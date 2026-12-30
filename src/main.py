@@ -5,7 +5,7 @@ import os
 import time
 from typing import Any
 
-from src.ai import analizar_con_fallback
+from src.ai import analizar_con_fallback, extraer_thumbnails, verificar_reforma_y_fotos_ia
 from src.filters import (
     DIAS_MAX_PUBLICACION,
     M2_MIN,
@@ -83,6 +83,7 @@ def main() -> None:
     precios_m2: list[float] = []
     errores: list[str] = []
     modelos_usados: set[str] = set()
+    thumbs_por_id: dict[str, list[str]] = {}
 
     for zona in ZONAS:
         try:
@@ -143,8 +144,16 @@ def main() -> None:
                     prop_type = str(a.get("propertyType", "")).lower()
                     tipo_bonus = 15.0 if ("penthouse" in prop_type or "duplex" in prop_type) else 0.0
                     rebaja_bonus = 20.0 if bajada else 0.0
-                    pm2_bonus = max(0.0, 6000.0 - (precio_num / size_num)) / 200.0 if (precio_num and size_num) else 0.0
-                    parking_bonus = 10.0 if (precio_num and precio_num > PRECIO_PARKING_OBLIGATORIO and a.get("hasParkingSpace") is True) else 0.0
+                    pm2_bonus = (
+                        max(0.0, 6000.0 - (precio_num / size_num)) / 200.0
+                        if (precio_num and size_num)
+                        else 0.0
+                    )
+                    parking_bonus = (
+                        10.0
+                        if (precio_num and precio_num > PRECIO_PARKING_OBLIGATORIO and a.get("hasParkingSpace") is True)
+                        else 0.0
+                    )
                     upsert_cola(conn, prop_id, tipo_bonus + rebaja_bonus + pm2_bonus + parking_bonus, 0)
             conn.commit()
         except Exception as exc:
@@ -161,6 +170,7 @@ def main() -> None:
     for item in listar_pendientes_ia(conn, max_pendientes):
         prop_id = item["id"]
         ficha = json.loads(item["ficha_json"])
+        thumbs_por_id[prop_id] = extraer_thumbnails(ficha, limite=4)
         try:
             p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
             p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
@@ -193,6 +203,7 @@ def main() -> None:
             ficha = pool.get("details/byid", {"propertyCode": prop_id, "locale": "es"})
             if not es_ficha_valida(ficha):
                 raise RuntimeError("Ficha vacía o inválida")
+            thumbs_por_id[prop_id] = extraer_thumbnails(ficha, limite=4)
             try:
                 p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
                 p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
@@ -228,6 +239,20 @@ def main() -> None:
         conn.commit()
         if idx < len(lote) - 1:
             time.sleep(max(1.0, 4.0 / max(1, pool.alive_count)))
+
+    aptos_verificados: list[dict[str, Any]] = []
+    for p in aptos:
+        prop_id = str(p.get("url") or "").rstrip("/").split("/")[-1]
+        thumbs = thumbs_por_id.get(prop_id, [])
+        check = verificar_reforma_y_fotos_ia(p, thumbs, gemini_key, claude_key)
+        if check["estado"] == "apto":
+            aptos_verificados.append(p)
+        elif check["estado"] == "dudoso":
+            p["_motivo_duda"] = check["motivo"] or "fotos IA, verificar estado"
+            dudosos.append(p)
+        else:
+            descartados += 1
+    aptos = aptos_verificados
 
     aptos.sort(key=lambda p: _score_apto(p, mediana), reverse=True)
     aptos_mostrar = aptos[:20]
