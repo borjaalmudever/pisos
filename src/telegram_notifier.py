@@ -5,6 +5,8 @@ from typing import Any
 
 import httpx
 
+MAX_TELEGRAM_CHARS = 3900
+
 
 def send_telegram_report(
     candidates: list[dict[str, Any]],
@@ -23,51 +25,77 @@ def send_telegram_report(
     if not token or not chat_id:
         return False
 
+    medians_norm = {
+        str(k).strip().lower(): v
+        for k, v in (district_medians or {}).items()
+        if v is not None
+    }
+
     lines: list[str] = ["<b>Radar Idealista — Candidatos</b>", ""]
 
     for item in candidates:
         title = _esc(str(item.get("title") or "Piso"))
-        url = str(item.get("url") or "").strip()
-        price = item.get("price")
-        size = item.get("size")
+        url = _safe_url(item.get("url"))
         district = str(item.get("district") or "").strip()
-        offer = item.get("suggested_offer")
+        neighborhood = str(item.get("neighborhood") or "").strip()
+        zone = f"{district} / {neighborhood}" if district and neighborhood else (district or neighborhood)
+
+        price_num = _to_float(item.get("price"))
+        size_num = _to_float(item.get("size"))
+        offer_num = _to_float(item.get("suggested_offer"))
+        rooms = item.get("rooms")
+        floor = item.get("floor")
 
         header = f'<a href="{_esc(url)}">{title}</a>' if url else f"<b>{title}</b>"
-        ppm2_str = ""
+        lines.append(f"• {header}")
+
+        if zone:
+            lines.append(f"  Zona: {_esc(zone)}")
+
         meta_parts: list[str] = []
-        if price:
-            meta_parts.append(f"{int(float(price)):,} €".replace(",", "."))
-        if size:
-            meta_parts.append(f"{float(size):.0f} m²")
-        if price and size and float(size) > 0:
-            ppm2 = float(price) / float(size)
+        ppm2_str = ""
+        if price_num and price_num > 0:
+            meta_parts.append(f"{int(round(price_num)):,} €".replace(",", "."))
+        if size_num and size_num > 0:
+            meta_parts.append(f"{size_num:.0f} m²")
+        if price_num and size_num and price_num > 0 and size_num > 0:
+            ppm2 = price_num / size_num
             meta_parts.append(f"{ppm2:,.0f} €/m²".replace(",", "."))
-            med = district_medians.get(district.lower())
+            med = medians_norm.get(district.lower())
             if med and med > 0:
                 diff_pct = ((ppm2 - med) / med) * 100.0
                 sign = "+" if diff_pct >= 0 else ""
                 ppm2_str = f" (mediana {_esc(district)}: {sign}{diff_pct:.0f}%)"
 
-        lines.append(f"• {header}")
+        if rooms not in (None, ""):
+            meta_parts.append(f"{_esc(str(rooms))} hab.")
+        if floor not in (None, ""):
+            meta_parts.append(f"planta {_esc(str(floor))}")
+
         if meta_parts:
             lines.append(f"  {' · '.join(meta_parts)}{ppm2_str}")
-        if offer and price and float(price) > 0:
-            drop_pct = (1.0 - (float(offer) / float(price))) * 100.0
+
+        faltan = _missing_fields_summary(item)
+        if faltan:
+            lines.append(f"  ⚠️ Datos incompletos: {_esc(faltan)}")
+
+        if offer_num and price_num and price_num > 0 and offer_num < price_num:
+            drop_pct = (1.0 - (offer_num / price_num)) * 100.0
             lines.append(
-                f"  Oferta sugerida: {int(offer):,} € (-{drop_pct:.1f}%)".replace(",", ".")
+                f"  Oferta sugerida: {int(round(offer_num)):,} € (-{drop_pct:.1f}%)".replace(",", ".")
             )
+
         notes = str(item.get("ai_notes") or "").strip()
         if notes:
             lines.append(f"  {_esc(notes)}")
         lines.append("")
 
     if confirm_list:
-        lines.append("<b>Por confirmar</b>")
+        lines.append("<b>Por confirmar / Dudosos</b>")
         for item in confirm_list[:10]:
             title = _esc(str(item.get("title") or item.get("id") or "Ficha"))
             reason = _esc(str(item.get("reason") or "pendiente"))
-            url = str(item.get("url") or "").strip()
+            url = _safe_url(item.get("url"))
             if url:
                 lines.append(f'• <a href="{_esc(url)}">{title}</a> — {reason}')
             else:
@@ -77,21 +105,74 @@ def send_telegram_report(
     if truncated_by_budget:
         lines.append("<i>Corte por presupuesto de tiempo; el resto queda en cola.</i>")
 
-    message = "\n".join(lines).strip()
+    chunks = _split_message(lines, MAX_TELEGRAM_CHARS)
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
 
     with httpx.Client(timeout=15.0) as client:
-        resp = client.post(
-            api_url,
-            json={
-                "chat_id": chat_id,
-                "text": message,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-        )
-        resp.raise_for_status()
+        for chunk in chunks:
+            resp = client.post(
+                api_url,
+                json={
+                    "chat_id": chat_id,
+                    "text": chunk,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+            )
+            resp.raise_for_status()
     return True
+
+
+def _missing_fields_summary(item: dict[str, Any]) -> str:
+    missing: list[str] = []
+    if item.get("rooms") in (None, ""):
+        missing.append("hab.")
+    if item.get("floor") in (None, ""):
+        missing.append("planta")
+    if not str(item.get("description") or "").strip():
+        missing.append("descripción")
+    photos = item.get("photos")
+    if not isinstance(photos, list) or len(photos) == 0:
+        missing.append("fotos")
+    return ", ".join(missing)
+
+
+def _split_message(lines: list[str], limit: int) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for line in lines:
+        add_len = len(line) + (1 if current else 0)
+        if current and current_len + add_len > limit:
+            chunks.append("\n".join(current).strip())
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += add_len
+
+    if current:
+        text = "\n".join(current).strip()
+        if text:
+            chunks.append(text)
+    return chunks
+
+
+def _to_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_url(val: Any) -> str:
+    url = str(val or "").strip()
+    if url.startswith(("https://", "http://")):
+        return url
+    return ""
 
 
 def _esc(text: str) -> str:
