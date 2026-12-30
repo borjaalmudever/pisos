@@ -9,6 +9,7 @@ PRECIO_MAX = 620_000
 PRECIO_PARKING_OBLIGATORIO = 400_000
 M2_MIN = 80
 HAB_MIN = 2
+PLANTA_MIN = 2  # Evita bajo (0), sótano (<0) y 1.ª planta (1)
 DIAS_MAX_PUBLICACION = 14
 
 _REFORMA_DURO_RE = re.compile(
@@ -18,6 +19,15 @@ _REFORMA_DURO_RE = re.compile(
 )
 _GANCHO_RE = re.compile(
     r"\b(cesion de remate|cesión de remate|subasta|nuda propiedad|alquilado con renta)\b",
+    re.I,
+)
+_PRIMERA_PLANTA_RE = re.compile(
+    r"\b(1[ªa]?\s*planta|primera\s+planta|planta\s+1(?:\b|[^\d])|bajo|sotano|sótano)\b",
+    re.I,
+)
+_CEE_MALA_RE = re.compile(
+    r"\b(?:certificad[oa]\s+energ[eé]tic[oa]|etiqueta\s+energ[eé]tica|cee|consumo|emisiones)"
+    r"[^.\n]{0,35}\b([efg])\b",
     re.I,
 )
 
@@ -69,6 +79,13 @@ def to_bool_or_none(v: Any) -> bool | None:
     if s in {"false", "no", "0"}:
         return False
     return None
+
+
+def _normalizar_cee(val: Any) -> str | None:
+    if not val:
+        return None
+    m = re.search(r"\b([abcdefg])\b", norm_text(val))
+    return m.group(1).upper() if m else None
 
 
 def dentro_de_ultimas_semanas(obj: dict[str, Any], dias_max: int = DIAS_MAX_PUBLICACION) -> bool:
@@ -128,6 +145,7 @@ def clasificar(p: dict[str, Any]) -> str:
     ocupado = to_bool_or_none(p.get("ocupado"))
     alquilado = to_bool_or_none(p.get("alquilado"))
     nuda = to_bool_or_none(p.get("nudaPropiedad"))
+    cee = _normalizar_cee(p.get("certificacionEnergetica"))
 
     reforma_raw = norm_text(p.get("reformaConsiderable")).strip()
     if reforma_raw not in {"ninguna", "leve", "considerable", "integral"}:
@@ -136,10 +154,15 @@ def clasificar(p: dict[str, Any]) -> str:
     texto_revision = norm_text(
         " ".join(
             str(p.get(k) or "")
-            for k in ("titulo", "resumen", "estadoYReforma", "riesgos")
+            for k in ("titulo", "resumen", "estadoYReforma", "riesgos", "gastos")
         )
     )
     reforma_duro_texto = bool(_REFORMA_DURO_RE.search(texto_revision))
+
+    if cee is None:
+        m_cee = _CEE_MALA_RE.search(texto_revision)
+        if m_cee:
+            cee = m_cee.group(1).upper()
 
     gastos_txt = norm_text(p.get("gastos"))
     parking_aparte = bool(re.search(r"garaje.*aparte|parking.*aparte|plaza.*aparte", gastos_txt))
@@ -154,6 +177,7 @@ def clasificar(p: dict[str, Any]) -> str:
     p["alquilado"] = alquilado
     p["nudaPropiedad"] = nuda
     p["reformaConsiderable"] = reforma_raw or None
+    p["certificacionEnergetica"] = cee
 
     zona = norm_text(f"{p.get('distrito', '')} {p.get('barrio', '')}")
     en_zona = bool(re.search(r"arganzuela|imperial|legazpi|puerta del angel", zona))
@@ -166,10 +190,11 @@ def clasificar(p: dict[str, Any]) -> str:
         or alquilado is True
         or nuda is True
         or ascensor is False
+        or cee in {"E", "F", "G"}
         or reforma_raw in {"considerable", "integral"}
         or reforma_duro_texto
         or (exige_parking and p["parking"] is False)
-        or (planta is not None and planta <= 0)
+        or (planta is not None and planta < PLANTA_MIN)
         or (precio is not None and (precio <= 0 or precio > PRECIO_MAX))
         or (m2 is not None and m2 < M2_MIN)
         or (hab is not None and hab < HAB_MIN)
