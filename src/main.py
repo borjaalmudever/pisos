@@ -173,7 +173,7 @@ def main() -> None:
         thumbs_por_id[prop_id] = extraer_thumbnails(ficha, limite=4)
         try:
             p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
-            p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
+            p["url"] = f"https://www.idealista.com/inmueble/{prop_id}/"
             if p.get("_modelo"):
                 modelos_usados.add(p["_modelo"])
             estado = clasificar(p)
@@ -206,7 +206,7 @@ def main() -> None:
             thumbs_por_id[prop_id] = extraer_thumbnails(ficha, limite=4)
             try:
                 p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
-                p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
+                p["url"] = f"https://www.idealista.com/inmueble/{prop_id}/"
                 if p.get("_modelo"):
                     modelos_usados.add(p["_modelo"])
                 estado = clasificar(p)
@@ -256,6 +256,11 @@ def main() -> None:
 
     aptos.sort(key=lambda p: _score_apto(p, mediana), reverse=True)
     aptos_mostrar = aptos[:20]
+
+    # No enviar Telegram si no hay pisos revisados ni candidatos (ni dudosos)
+    if procesados_ok == 0 and not aptos_mostrar and not dudosos:
+        conn.close()
+        return
 
     resumen = (
         f"Pisos de hoy (máx. 20) — "
