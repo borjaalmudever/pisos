@@ -1,0 +1,75 @@
+name: Radar Idealista Madrid
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_fichas:
+        description: "Máximo de fichas a revisar"
+        required: false
+        default: "20"
+      max_pendientes:
+        description: "Máximo de pendientes IA a reintentar"
+        required: false
+        default: "15"
+
+permissions:
+  contents: write
+
+jobs:
+  run-radar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Restore state-db branch
+        uses: actions/checkout@v4
+        with:
+          ref: state-db
+          path: .state_branch
+        continue-on-error: true
+
+      - name: Copy SQLite state if exists
+        run: |
+          mkdir -p data
+          if [ -f .state_branch/data/estado.db ]; then
+            cp .state_branch/data/estado.db data/estado.db
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install httpx
+
+      - name: Run pipeline
+        env:
+          REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          CLAUDE_KEY: ${{ secrets.CLAUDE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_BASE_URL: ${{ vars.GEMINI_BASE_URL }}
+          CLAUDE_API_URL: ${{ vars.CLAUDE_API_URL }}
+          MAX_FICHAS: ${{ inputs.max_fichas || '20' }}
+          MAX_PENDIENTES: ${{ inputs.max_pendientes || '15' }}
+        run: python -m src.main
+
+      - name: Persist SQLite state to state-db branch
+        run: |
+          if [ ! -f data/estado.db ]; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin state-db || true
+          git checkout -B state-db
+          git add -f data/estado.db
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update radar state [skip ci]"
+            git push -u origin state-db
+          fi
