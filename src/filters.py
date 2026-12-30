@@ -6,9 +6,20 @@ from datetime import datetime, timezone
 from typing import Any
 
 PRECIO_MAX = 620_000
+PRECIO_PARKING_OBLIGATORIO = 400_000
 M2_MIN = 80
 HAB_MIN = 2
 DIAS_MAX_PUBLICACION = 14
+
+_REFORMA_DURO_RE = re.compile(
+    r"\b(reforma integral|a reformar por completo|vaciar|demolicion|demolición|"
+    r"estructura da[ñn]ada|sin cocina|sin ba[ñn]o|humedades graves|ruina|okupa|ocupado ilegal)\b",
+    re.I,
+)
+_GANCHO_RE = re.compile(
+    r"\b(cesion de remate|cesión de remate|subasta|nuda propiedad|alquilado con renta)\b",
+    re.I,
+)
 
 
 def norm_text(text: Any) -> str:
@@ -16,6 +27,16 @@ def norm_text(text: Any) -> str:
         return ""
     s = unicodedata.normalize("NFD", str(text).lower())
     return "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+
+
+def es_anuncio_gancho(anuncio: dict[str, Any]) -> bool:
+    texto = norm_text(
+        " ".join(
+            str(anuncio.get(k) or "")
+            for k in ("title", "description", "address", "neighborhood", "operation")
+        )
+    )
+    return bool(_GANCHO_RE.search(texto))
 
 
 def to_num_or_none(v: Any) -> float | None:
@@ -103,21 +124,41 @@ def clasificar(p: dict[str, Any]) -> str:
     hab = to_num_or_none(p.get("habitaciones"))
     planta = to_num_or_none(p.get("planta"))
     ascensor = to_bool_or_none(p.get("ascensor"))
+    parking = to_bool_or_none(p.get("parking"))
     ocupado = to_bool_or_none(p.get("ocupado"))
     alquilado = to_bool_or_none(p.get("alquilado"))
     nuda = to_bool_or_none(p.get("nudaPropiedad"))
+
+    reforma_raw = norm_text(p.get("reformaConsiderable")).strip()
+    if reforma_raw not in {"ninguna", "leve", "considerable", "integral"}:
+        reforma_raw = ""
+
+    texto_revision = norm_text(
+        " ".join(
+            str(p.get(k) or "")
+            for k in ("titulo", "resumen", "estadoYReforma", "riesgos")
+        )
+    )
+    reforma_duro_texto = bool(_REFORMA_DURO_RE.search(texto_revision))
+
+    gastos_txt = norm_text(p.get("gastos"))
+    parking_aparte = bool(re.search(r"garaje.*aparte|parking.*aparte|plaza.*aparte", gastos_txt))
 
     p["precio"] = int(precio) if precio is not None else None
     p["m2"] = m2
     p["habitaciones"] = hab
     p["planta"] = planta
     p["ascensor"] = ascensor
+    p["parking"] = False if parking_aparte else parking
     p["ocupado"] = ocupado
     p["alquilado"] = alquilado
     p["nudaPropiedad"] = nuda
+    p["reformaConsiderable"] = reforma_raw or None
 
     zona = norm_text(f"{p.get('distrito', '')} {p.get('barrio', '')}")
     en_zona = bool(re.search(r"arganzuela|imperial|legazpi|puerta del angel", zona))
+
+    exige_parking = precio is not None and precio > PRECIO_PARKING_OBLIGATORIO
 
     if (
         (zona.strip() and not en_zona)
@@ -125,6 +166,9 @@ def clasificar(p: dict[str, Any]) -> str:
         or alquilado is True
         or nuda is True
         or ascensor is False
+        or reforma_raw in {"considerable", "integral"}
+        or reforma_duro_texto
+        or (exige_parking and p["parking"] is False)
         or (planta is not None and planta <= 0)
         or (precio is not None and (precio <= 0 or precio > PRECIO_MAX))
         or (m2 is not None and m2 < M2_MIN)
@@ -134,5 +178,7 @@ def clasificar(p: dict[str, Any]) -> str:
 
     obligatorios = [precio, m2, hab, planta, ascensor, ocupado, alquilado]
     if not en_zona or any(v is None for v in obligatorios):
+        return "dudoso"
+    if exige_parking and p["parking"] is None:
         return "dudoso"
     return "apto"
