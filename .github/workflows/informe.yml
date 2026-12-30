@@ -1,0 +1,95 @@
+name: Informe Idealista Madrid
+
+on:
+  schedule:
+    - cron: "0 7 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      max_fichas:
+        description: "Máximo de fichas nuevas a analizar"
+        required: false
+        default: "40"
+
+concurrency:
+  group: informe-idealista-madrid
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout rama de estado (state-db)
+        uses: actions/checkout@v4
+        with:
+          ref: state-db
+          path: state-branch
+        continue-on-error: true
+
+      - name: Restaurar estado SQLite
+        run: |
+          mkdir -p repo/data
+          if [ -f state-branch/data/estado.db ]; then
+            cp state-branch/data/estado.db repo/data/estado.db
+            echo "Restaurado data/estado.db desde state-db."
+          else
+            echo "No existe state-db todavía; se creará una base nueva."
+          fi
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: repo/requirements.txt
+
+      - name: Instalar dependencias
+        working-directory: repo
+        run: pip install -r requirements.txt
+
+      - name: Ejecutar informe
+        working-directory: repo
+        env:
+          REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          CLAUDE_KEY: ${{ secrets.CLAUDE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MAX_FICHAS: ${{ github.event.inputs.max_fichas || '40' }}
+        run: python -m src.main
+
+      - name: Guardar estado SQLite en rama state-db
+        if: always() && hashFiles('repo/data/estado.db') != ''
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          rm -rf state-push
+          git clone --no-checkout --filter=blob:none "https://x-access-token:${{ secrets.GITHUB_TOKEN || github.token }}@github.com/${{ github.repository }}.git" state-push
+          cd state-push
+
+          if git ls-remote --exit-code --heads origin state-db >/dev/null 2>&1; then
+            git fetch origin state-db
+            git checkout -B state-db origin/state-db
+          else
+            git checkout --orphan state-db
+          fi
+
+          mkdir -p data
+          cp ../repo/data/estado.db data/estado.db
+          git add data/estado.db
+
+          if git diff --staged --quiet; then
+            echo "Sin cambios en data/estado.db."
+          else
+            git commit -m "chore: actualizar estado.db (${{ github.run_id }})"
+            git push -u origin state-db
+          fi
