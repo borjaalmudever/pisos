@@ -14,7 +14,6 @@ from src.filters import (
     dentro_de_ultimas_semanas,
     norm_text,
 )
-from src.mailer import enviar_informe
 from src.realty import RealtyPool, buscar_anuncios, es_ficha_valida
 from src.storage import (
     borrar_cola,
@@ -31,6 +30,7 @@ from src.storage import (
     upsert_cola,
     upsert_visto,
 )
+from src.telegram_notifier import enviar_informe_telegram
 
 ZONAS = [
     {"nombre": "Arganzuela", "locationId": "0-EU-ES-28-07-001-079-02", "filtrar_barrio": False},
@@ -38,13 +38,23 @@ ZONAS = [
 ]
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 def main() -> None:
     raw_keys = os.environ.get("REALTY_KEYS", "")
     realty_keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
-    gemini_key = os.environ.get("GEMINI_KEY", "").strip()
-    claude_key = os.environ.get("CLAUDE_KEY", "").strip()
-    max_fichas = int(os.environ.get("MAX_FICHAS", "40"))
-    max_pendientes = int(os.environ.get("MAX_PENDIENTES", "15"))
+    gemini_key = (os.environ.get("GEMINI_KEY") or "").strip()
+    claude_key = (os.environ.get("CLAUDE_KEY") or "").strip()
+    max_fichas = _env_int("MAX_FICHAS", 40)
+    max_pendientes = _env_int("MAX_PENDIENTES", 15)
 
     pool = RealtyPool(realty_keys)
     conn = get_conn()
@@ -107,7 +117,8 @@ def main() -> None:
                 es_nuevo = prop_id not in vistos_map
                 bajada = bool(prev_precio and precio_num and precio_num <= prev_precio * 0.95)
                 if (es_nuevo or bajada) and not en_cola_o_pendiente(conn, prop_id):
-                    tipo_bonus = 15.0 if "penthouse" in str(a.get("propertyType", "")).lower() or "duplex" in str(a.get("propertyType", "")).lower() else 0.0
+                    prop_type = str(a.get("propertyType", "")).lower()
+                    tipo_bonus = 15.0 if ("penthouse" in prop_type or "duplex" in prop_type) else 0.0
                     rebaja_bonus = 20.0 if bajada else 0.0
                     pm2_bonus = max(0.0, 6000.0 - (precio_num / size_num)) / 200.0 if (precio_num and size_num) else 0.0
                     upsert_cola(conn, prop_id, tipo_bonus + rebaja_bonus + pm2_bonus, 0)
@@ -128,7 +139,7 @@ def main() -> None:
         ficha = json.loads(item["ficha_json"])
         try:
             p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
-            p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
+            p["url"] = f"https://www.idealista.com/inmueble/{prop_id}/"
             if p.get("_modelo"):
                 modelos_usados.add(p["_modelo"])
             estado = clasificar(p)
@@ -160,7 +171,7 @@ def main() -> None:
                 raise RuntimeError("Ficha vacía o inválida")
             try:
                 p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
-                p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
+                p["url"] = f"https://www.idealista.com/inmueble/{prop_id}/"
                 if p.get("_modelo"):
                     modelos_usados.add(p["_modelo"])
                 estado = clasificar(p)
@@ -179,10 +190,11 @@ def main() -> None:
                 errores.append(f"Ficha {prop_id} a pendientes IA: {exc_ia}")
         except Exception as exc_realty:
             intentos = int(item["intentos"]) + 1
-            if intentos >= 2 or "Todas las claves RealtyAPI" in str(exc_realty):
-                if "Todas las claves RealtyAPI" in str(exc_realty):
-                    errores.append(str(exc_realty))
-                    break
+            if "Todas las claves RealtyAPI" in str(exc_realty):
+                errores.append(str(exc_realty))
+                conn.commit()
+                break
+            if intentos >= 2:
                 borrar_cola(conn, prop_id)
                 errores.append(f"Ficha {prop_id} descartada Realty: {exc_realty}")
             else:
@@ -202,16 +214,16 @@ def main() -> None:
     aptos_mostrar = aptos[:20]
 
     resumen = (
-        f"<h2>Pisos de hoy (máx. 20)</h2>"
-        f"<p>Revisados OK: {procesados_ok} · Aptos: {len(aptos_mostrar)}/{len(aptos)} · "
+        f"Pisos de hoy (máx. 20) — "
+        f"Revisados OK: {procesados_ok} · Aptos: {len(aptos_mostrar)}/{len(aptos)} · "
         f"Dudosos: {len(dudosos)} · Descartados: {descartados} · "
         f"En cola: {contar_cola(conn)} · Pendientes IA: {contar_pendientes_ia(conn)} · "
         f"Vistos: {contar_vistos(conn)} · "
         f"Claves Realty vivas: {pool.alive_count}/{len(pool.keys)} · "
         f"Modelos: {', '.join(sorted(modelos_usados)) or 'ninguno'}"
-        f"{f' · Mediana: {mediana} €/m²' if mediana else ''}</p>"
+        f"{f' · Mediana: {mediana} €/m²' if mediana else ''}"
     )
-    enviar_informe(resumen, aptos_mostrar, dudosos, errores)
+    enviar_informe_telegram(resumen, aptos_mostrar, dudosos, errores)
     conn.close()
 
 
