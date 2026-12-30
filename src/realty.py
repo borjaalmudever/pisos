@@ -201,7 +201,19 @@ def fetch_properties(
     base_url = (os.getenv("REALTY_API_URL") or BASE_URL).strip()
     loc_arganzuela = (os.getenv("REALTY_LOC_ARGANZUELA") or "").strip()
     loc_puerta_angel = (os.getenv("REALTY_LOC_PUERTA_ANGEL") or "").strip()
-    ruta = (os.getenv("REALTY_SEARCH_PATH") or "/search").strip()
+            ruta = (os.getenv("REALTY_SEARCH_PATH") or "/search/bylocation").strip()
+            resp = pool.get(
+                ruta,
+                {
+                    "location": "Madrid",
+                    "locationId": location_id,
+                    "country": "es",
+                    "searchType": "For_Sale",
+                    "propertyType": "homes",
+                    "page": 1,
+                    "resultCount": min(max(limit - len(resultados), 1), 50),
+                },
+            )
 
     zonas: list[tuple[str, str, bool]] = []
     if loc_arganzuela:
