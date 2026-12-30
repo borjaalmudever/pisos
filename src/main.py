@@ -10,8 +10,10 @@ from src.filters import (
     DIAS_MAX_PUBLICACION,
     M2_MIN,
     PRECIO_MAX,
+    PRECIO_PARKING_OBLIGATORIO,
     clasificar,
     dentro_de_ultimas_semanas,
+    es_anuncio_gancho,
     norm_text,
 )
 from src.realty import RealtyPool, buscar_anuncios, es_ficha_valida
@@ -46,6 +48,25 @@ def _env_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         return default
+
+
+def _score_apto(p: dict[str, Any], mediana: int | None) -> float:
+    base = float(p.get("puntuacion") or 0)
+    precio = p.get("precio")
+    m2 = p.get("m2")
+    if p.get("parking") is True:
+        base += 10.0
+    elif precio and precio > PRECIO_PARKING_OBLIGATORIO:
+        base -= 15.0
+    if (p.get("planta") or 0) >= 3:
+        base += 5.0
+    if mediana and precio and m2 and m2 > 0:
+        ratio = (precio / m2) / mediana
+        if ratio <= 0.90:
+            base += 10.0
+        elif ratio >= 1.20:
+            base -= 12.0
+    return base
 
 
 def main() -> None:
@@ -86,6 +107,8 @@ def main() -> None:
                 prop_id = str(a.get("propertyCode") or "").strip()
                 if not prop_id or not dentro_de_ultimas_semanas(a, DIAS_MAX_PUBLICACION):
                     continue
+                if es_anuncio_gancho(a):
+                    continue
                 if zona["filtrar_barrio"]:
                     texto_zona = norm_text(
                         " ".join(
@@ -121,7 +144,8 @@ def main() -> None:
                     tipo_bonus = 15.0 if ("penthouse" in prop_type or "duplex" in prop_type) else 0.0
                     rebaja_bonus = 20.0 if bajada else 0.0
                     pm2_bonus = max(0.0, 6000.0 - (precio_num / size_num)) / 200.0 if (precio_num and size_num) else 0.0
-                    upsert_cola(conn, prop_id, tipo_bonus + rebaja_bonus + pm2_bonus, 0)
+                    parking_bonus = 10.0 if (precio_num and precio_num > PRECIO_PARKING_OBLIGATORIO and a.get("hasParkingSpace") is True) else 0.0
+                    upsert_cola(conn, prop_id, tipo_bonus + rebaja_bonus + pm2_bonus + parking_bonus, 0)
             conn.commit()
         except Exception as exc:
             errores.append(f"{zona['nombre']}: {exc}")
@@ -139,7 +163,7 @@ def main() -> None:
         ficha = json.loads(item["ficha_json"])
         try:
             p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
-            p["url"] = f"https://www.idealista.com/inmueble/{prop_id}/"
+            p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
             if p.get("_modelo"):
                 modelos_usados.add(p["_modelo"])
             estado = clasificar(p)
@@ -171,7 +195,7 @@ def main() -> None:
                 raise RuntimeError("Ficha vacía o inválida")
             try:
                 p = analizar_con_fallback(ficha, mediana, gemini_key, claude_key)
-                p["url"] = f"https://www.idealista.com/inmueble/{prop_id}/"
+                p["url"] = f"[https://www.idealista.com/inmueble/](https://www.idealista.com/inmueble/){prop_id}/"
                 if p.get("_modelo"):
                     modelos_usados.add(p["_modelo"])
                 estado = clasificar(p)
@@ -205,12 +229,7 @@ def main() -> None:
         if idx < len(lote) - 1:
             time.sleep(max(1.0, 4.0 / max(1, pool.alive_count)))
 
-    aptos.sort(
-        key=lambda p: (p.get("puntuacion") or 0)
-        + (10 if p.get("parking") is True else 0)
-        + (5 if (p.get("planta") or 0) >= 3 else 0),
-        reverse=True,
-    )
+    aptos.sort(key=lambda p: _score_apto(p, mediana), reverse=True)
     aptos_mostrar = aptos[:20]
 
     resumen = (
