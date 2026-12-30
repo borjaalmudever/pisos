@@ -4,6 +4,7 @@ import html
 import os
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -20,6 +21,16 @@ def _esc(val: Any) -> str:
 
 def _strip_tags(text: str) -> str:
     return re.sub(r"<[^>]+>", "", text)
+
+
+def _url_segura(raw: Any) -> str | None:
+    if not raw:
+        return None
+    u = str(raw).strip()
+    parsed = urlparse(u)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return html.escape(u, quote=True)
+    return None
 
 
 def _to_float(val: Any) -> float | None:
@@ -98,7 +109,7 @@ def _es_posible_duplicado(actual: dict[str, Any], previos: list[dict[str, Any]])
         pl_prev = _to_float(prev.get("planta"))
         if not p_prev or not m_prev:
             continue
-        misma_planta = (pl_act is None or pl_prev is None or pl_act == pl_prev)
+        misma_planta = pl_act is None or pl_prev is None or pl_act == pl_prev
         if (
             abs(p_act - p_prev) / max(p_act, p_prev) <= 0.05
             and abs(m_act - m_prev) / max(m_act, m_prev) <= 0.08
@@ -124,9 +135,9 @@ def _formatear_tarjeta_tg(
     motivo_duda: str | None = None,
 ) -> str:
     badge = _badge_score(p.get("puntuacion"))
-    url = (p.get("url") or "").strip()
+    url_segura = _url_segura(p.get("url"))
     titulo = _esc(_recortar(p.get("titulo") or "Inmueble", 95))
-    cabecera = f'<a href="{html.escape(url)}">{titulo}</a>' if url else f"<b>{titulo}</b>"
+    cabecera = f'<a href="{url_segura}">{titulo}</a>' if url_segura else f"<b>{titulo}</b>"
 
     score_num = _to_float(p.get("puntuacion"))
     score_txt = f" <code>{int(score_num)}/100</code>" if score_num is not None else ""
@@ -151,9 +162,12 @@ def _formatear_tarjeta_tg(
     else:
         pk_str = "🅿️ garaje ?"
 
+    cee = (p.get("certificacionEnergetica") or "").strip().upper()
+    cee_str = f" · ⚡ {html.escape(cee)}" if cee in {"A", "B", "C", "D"} else ""
+
     lineas = [
         f"{badge} {idx}. {cabecera}{score_txt}{dup_tag}",
-        f"💶 {precio_str}{pm2_str} · 📐 {m2_str} · 🛏 {hab_str} · 🏢 {planta_str} · {pk_str}",
+        f"💶 {precio_str}{pm2_str} · 📐 {m2_str} · 🛏 {hab_str} · 🏢 {planta_str} · {pk_str}{cee_str}",
     ]
 
     if motivo_duda:
@@ -173,8 +187,6 @@ def _formatear_tarjeta_tg(
         lineas.append(f"🎯 <b>Oferta orientativa:</b> {_fmt_oferta(precio_num, p.get('ofertaSugerida'))}")
     if p.get("riesgos"):
         lineas.append(f"⚠️ <b>A tener en cuenta:</b> {_esc(_recortar(p.get('riesgos'), 180))}")
-    if url:
-        lineas.append(f'🔗 <a href="{html.escape(url)}">Abrir en Idealista</a>')
 
     return "\n".join(lineas)
 
@@ -276,7 +288,7 @@ def enviar_informe_telegram(
         )
 
     mensajes = _trocear_bloques(bloques)
-    api_url = f"https://api.telegram.org/bot{token}/sendMessage"
+    api_url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){token}/sendMessage"
 
     with httpx.Client(timeout=20.0) as client:
         for msg in mensajes:
