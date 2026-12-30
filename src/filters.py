@@ -1,205 +1,110 @@
 from __future__ import annotations
 
-import re
-import unicodedata
-from datetime import datetime, timezone
 from typing import Any
 
-PRECIO_MAX = 620_000
-PRECIO_PARKING_OBLIGATORIO = 400_000
-M2_MIN = 80
-HAB_MIN = 2
-PLANTA_MIN = 2  # Evita bajo (0), sótano (<0) y 1.ª planta (1)
-DIAS_MAX_PUBLICACION = 14
+MAX_PRICE = 620_000
+MIN_SIZE = 80.0
+MIN_ROOMS = 2
+MIN_FLOOR = 2
+PARKING_REQUIRED_ABOVE = 400_000
+MAX_DAYS_SINCE_UPDATE = 14
+FORBIDDEN_ENERGY = {"E", "F", "G"}
 
-_REFORMA_DURO_RE = re.compile(
-    r"\b(reforma integral|a reformar por completo|vaciar|demolicion|demolición|"
-    r"estructura da[ñn]ada|sin cocina|sin ba[ñn]o|humedades graves|ruina|okupa|ocupado ilegal)\b",
-    re.I,
-)
-_GANCHO_RE = re.compile(
-    r"\b(cesion de remate|cesión de remate|subasta|nuda propiedad|alquilado con renta)\b",
-    re.I,
-)
-_CEE_MALA_RE = re.compile(
-    r"\b(?:certificad[oa]\s+energ[eé]tic[oa]|etiqueta\s+energ[eé]tica|cee|consumo|emisiones)"
-    r"[^.\n]{0,35}\b([efg])\b",
-    re.I,
+FORBIDDEN_TEXT_TERMS = (
+    "nuda propiedad",
+    "okupado",
+    "ocupado",
+    "alquilado con inquilino",
+    "reforma integral",
+    "reforma considerable",
+    "a reformar por completo",
+    "derribo",
 )
 
 
-def norm_text(text: Any) -> str:
-    if not text:
-        return ""
-    s = unicodedata.normalize("NFD", str(text).lower())
-    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+def hard_filter(prop: dict[str, Any]) -> tuple[str, str]:
+    """
+    Devuelve:
+      ("pass", "")
+      ("rejected_hard", motivo)
+      ("missing_data", motivo)
+    """
+    operation = str(prop.get("operation") or "sale").lower()
+    if operation != "sale":
+        return "rejected_hard", "no es venta"
 
-
-def es_anuncio_gancho(anuncio: dict[str, Any]) -> bool:
-    texto = norm_text(
-        " ".join(
-            str(anuncio.get(k) or "")
-            for k in ("title", "description", "address", "neighborhood", "operation")
-        )
-    )
-    return bool(_GANCHO_RE.search(texto))
-
-
-def to_num_or_none(v: Any) -> float | None:
-    if v is None or isinstance(v, bool):
-        return None
-    if isinstance(v, (int, float)):
-        return float(v)
-    s = str(v).strip()
-    if not s:
-        return None
-    limpio = re.sub(r"€|m²|m2", "", s, flags=re.I).strip().replace(" ", "")
-    if re.match(r"^\d{1,3}(\.\d{3})+(,\d+)?$", limpio):
-        norm = limpio.replace(".", "").replace(",", ".")
-    else:
-        norm = limpio.replace(",", ".")
+    price = prop.get("price")
+    if price is None:
+        return "missing_data", "sin precio"
     try:
-        return float(norm)
-    except ValueError:
-        return None
+        price_val = float(price)
+    except (TypeError, ValueError):
+        return "missing_data", "precio invalido"
+    if price_val > MAX_PRICE:
+        return "rejected_hard", f"precio {price_val:.0f} > {MAX_PRICE}"
 
+    size = prop.get("size")
+    if size is None:
+        return "missing_data", "sin m2"
+    try:
+        size_val = float(size)
+    except (TypeError, ValueError):
+        return "missing_data", "m2 invalidos"
+    if size_val < MIN_SIZE:
+        return "rejected_hard", f"m2 {size_val:.0f} < {MIN_SIZE:.0f}"
 
-def to_bool_or_none(v: Any) -> bool | None:
-    if isinstance(v, bool):
-        return v
-    if v is None:
-        return None
-    s = str(v).strip().lower()
-    if s in {"true", "si", "sí", "1"}:
-        return True
-    if s in {"false", "no", "0"}:
-        return False
-    return None
+    rooms = prop.get("rooms")
+    if rooms is None:
+        return "missing_data", "sin habitaciones"
+    try:
+        rooms_int = int(rooms)
+    except (TypeError, ValueError):
+        return "missing_data", "habitaciones invalidas"
+    if rooms_int < MIN_ROOMS:
+        return "rejected_hard", f"habitaciones {rooms_int} < {MIN_ROOMS}"
 
+    has_lift = prop.get("hasLift")
+    if has_lift is False:
+        return "rejected_hard", "sin ascensor"
 
-def _normalizar_cee(val: Any) -> str | None:
-    if not val:
-        return None
-    m = re.search(r"\b([abcdefg])\b", norm_text(val))
-    return m.group(1).upper() if m else None
+    floor = prop.get("floor")
+    if floor is None:
+        return "missing_data", "sin planta"
+    try:
+        floor_int = int(floor)
+    except (TypeError, ValueError):
+        floor_str = str(floor).strip().lower()
+        if any(k in floor_str for k in ("bajo", "sótano", "sotano", "semisótano", "semisotano", "bj", "en")):
+            return "rejected_hard", f"planta no valida ({floor})"
+        return "missing_data", f"planta ambigua ({floor})"
+    if floor_int < MIN_FLOOR:
+        return "rejected_hard", f"planta {floor_int} < {MIN_FLOOR}"
 
+    if price_val > PARKING_REQUIRED_ABOVE:
+        has_parking = prop.get("hasParkingSpace")
+        if has_parking is False:
+            return "rejected_hard", "sin garaje (>400k)"
 
-def dentro_de_ultimas_semanas(obj: dict[str, Any], dias_max: int = DIAS_MAX_PUBLICACION) -> bool:
-    if not isinstance(obj, dict):
-        return True
-    fuentes = [x for x in (obj, obj.get("detail"), obj.get("data")) if isinstance(x, dict)]
-    campos = (
-        "lastUpdate",
-        "updatedDate",
-        "modificationDate",
-        "lastModificationDate",
-        "publishedDate",
-        "date",
-        "creationDate",
-    )
-    raw = None
-    for f in fuentes:
-        for c in campos:
-            if f.get(c) not in (None, ""):
-                raw = f[c]
-                break
-        if raw is not None:
-            break
-    if raw is None:
-        return True
+    days = prop.get("daysSinceListing")
+    if days is not None:
+        try:
+            if float(days) > MAX_DAYS_SINCE_UPDATE:
+                return "rejected_hard", f"antiguedad {days}d > {MAX_DAYS_SINCE_UPDATE}d"
+        except (TypeError, ValueError):
+            pass
 
-    ts: float | None = None
-    if isinstance(raw, (int, float)):
-        ts = float(raw) / 1000.0 if raw >= 1e12 else float(raw)
-    else:
-        s = str(raw).strip()
-        if re.match(r"^\d{10,13}$", s):
-            n = float(s)
-            ts = n / 1000.0 if n >= 1e12 else n
-        else:
-            try:
-                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                ts = dt.timestamp()
-            except ValueError:
-                return True
+    energy = str(prop.get("energyRating") or "").strip().upper()
+    if not energy:
+        return "missing_data", "sin CEE"
+    if energy in FORBIDDEN_ENERGY:
+        return "rejected_hard", f"CEE {energy}"
 
-    if ts is None or ts <= 0:
-        return True
-    diff_dias = (datetime.now(timezone.utc).timestamp() - ts) / 86400.0
-    return diff_dias <= dias_max
+    text = " ".join(
+        str(prop.get(k) or "")
+        for k in ("title", "description", "statusText", "housingType")
+    ).lower()
+    for term in FORBIDDEN_TEXT_TERMS:
+        if term in text:
+            return "rejected_hard", f"texto bloqueado: {term}"
 
-
-def clasificar(p: dict[str, Any]) -> str:
-    precio = to_num_or_none(p.get("precio"))
-    m2 = to_num_or_none(p.get("m2"))
-    hab = to_num_or_none(p.get("habitaciones"))
-    planta = to_num_or_none(p.get("planta"))
-    ascensor = to_bool_or_none(p.get("ascensor"))
-    parking = to_bool_or_none(p.get("parking"))
-    ocupado = to_bool_or_none(p.get("ocupado"))
-    alquilado = to_bool_or_none(p.get("alquilado"))
-    nuda = to_bool_or_none(p.get("nudaPropiedad"))
-    cee = _normalizar_cee(p.get("certificacionEnergetica"))
-
-    reforma_raw = norm_text(p.get("reformaConsiderable")).strip()
-    if reforma_raw not in {"ninguna", "leve", "considerable", "integral"}:
-        reforma_raw = ""
-
-    texto_revision = norm_text(
-        " ".join(
-            str(p.get(k) or "")
-            for k in ("titulo", "resumen", "estadoYReforma", "riesgos", "gastos")
-        )
-    )
-    reforma_duro_texto = bool(_REFORMA_DURO_RE.search(texto_revision))
-
-    if cee is None:
-        m_cee = _CEE_MALA_RE.search(texto_revision)
-        if m_cee:
-            cee = m_cee.group(1).upper()
-
-    gastos_txt = norm_text(p.get("gastos"))
-    parking_aparte = bool(re.search(r"garaje.*aparte|parking.*aparte|plaza.*aparte", gastos_txt))
-
-    p["precio"] = int(precio) if precio is not None else None
-    p["m2"] = m2
-    p["habitaciones"] = hab
-    p["planta"] = planta
-    p["ascensor"] = ascensor
-    p["parking"] = False if parking_aparte else parking
-    p["ocupado"] = ocupado
-    p["alquilado"] = alquilado
-    p["nudaPropiedad"] = nuda
-    p["reformaConsiderable"] = reforma_raw or None
-    p["certificacionEnergetica"] = cee
-
-    zona = norm_text(f"{p.get('distrito', '')} {p.get('barrio', '')}")
-    en_zona = bool(re.search(r"arganzuela|imperial|legazpi|puerta del angel", zona))
-
-    exige_parking = precio is not None and precio > PRECIO_PARKING_OBLIGATORIO
-
-    if (
-        (zona.strip() and not en_zona)
-        or ocupado is True
-        or alquilado is True
-        or nuda is True
-        or ascensor is False
-        or cee in {"E", "F", "G"}
-        or reforma_raw in {"considerable", "integral"}
-        or reforma_duro_texto
-        or (exige_parking and p["parking"] is False)
-        or (planta is not None and planta < PLANTA_MIN)
-        or (precio is not None and (precio <= 0 or precio > PRECIO_MAX))
-        or (m2 is not None and m2 < M2_MIN)
-        or (hab is not None and hab < HAB_MIN)
-    ):
-        return "no"
-
-    obligatorios = [precio, m2, hab, planta, ascensor, ocupado, alquilado]
-    if not en_zona or any(v is None for v in obligatorios):
-        return "dudoso"
-    if exige_parking and p["parking"] is None:
-        return "dudoso"
-    return "apto"
+    return "pass", ""
