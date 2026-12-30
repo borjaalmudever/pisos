@@ -23,7 +23,6 @@ CAMPOS_PESADOS = {
     "photos",
     "videos",
     "virtual3DTours",
-    "energyCertification",
 }
 
 
@@ -59,6 +58,7 @@ def _build_prompt(ficha: dict[str, Any], mediana: int | None) -> str:
         "precio (número), m2 (número), habitaciones (número), planta (número, 0 si es baja, negativo si es sótano), "
         "ascensor, parking (booleano o null; si se paga aparte o es opcional/consultar, pon false o null y anota el sobrecoste en gastos), "
         "ocupado, alquilado, nudaPropiedad, "
+        "certificacionEnergetica (\"A\" | \"B\" | \"C\" | \"D\" | \"E\" | \"F\" | \"G\" | null), "
         "reformaConsiderable (\"ninguna\" | \"leve\" | \"considerable\" | \"integral\" | null), "
         "precioM2, puntuacion (0-100), resumen, "
         "valoracionPrecio, estadoYReforma, gastos, puntosFuertes, riesgos, preguntasVendedor, ofertaSugerida. "
