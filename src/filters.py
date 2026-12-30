@@ -21,10 +21,6 @@ _GANCHO_RE = re.compile(
     r"\b(cesion de remate|cesión de remate|subasta|nuda propiedad|alquilado con renta)\b",
     re.I,
 )
-_PRIMERA_PLANTA_RE = re.compile(
-    r"\b(1[ªa]?\s*planta|primera\s+planta|planta\s+1(?:\b|[^\d])|bajo|sotano|sótano)\b",
-    re.I,
-)
 _CEE_MALA_RE = re.compile(
     r"\b(?:certificad[oa]\s+energ[eé]tic[oa]|etiqueta\s+energ[eé]tica|cee|consumo|emisiones)"
     r"[^.\n]{0,35}\b([efg])\b",
