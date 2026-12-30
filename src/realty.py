@@ -39,11 +39,11 @@ class RealtyPool:
 
     def _quarantine(self, key: str, reason: str, cooldown_seconds: float) -> None:
         if self.db is not None:
-            self.db.quarantine_key(key, reason=reason, cooldown_seconds=cooldown_seconds)[span_0](start_span)[span_0](end_span)
+            self.db.quarantine_key(key, reason=reason, cooldown_seconds=cooldown_seconds)
 
     def _mark_ok(self, key: str) -> None:
         if self.db is not None:
-            self.db.mark_key_ok(key)[span_1](start_span)[span_1](end_span)
+            self.db.mark_key_ok(key)
 
     def get(self, ruta: str, params: dict[str, Any]) -> dict[str, Any]:
         if not self.keys:
@@ -61,7 +61,7 @@ class RealtyPool:
                 key = self.keys[k_idx]
                 if key in self.dead:
                     continue
-                if self.db is not None and not self.db.is_key_available(key):[span_2](start_span)[span_2](end_span)
+                if self.db is not None and not self.db.is_key_available(key):
                     continue
 
                 intentadas += 1
