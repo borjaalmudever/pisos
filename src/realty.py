@@ -174,10 +174,10 @@ def _normalizar_ficha(raw: dict[str, Any], zona: str, distrito: str) -> dict[str
 
 def fetch_properties(
     keys: list[str],
-    db_instance: Any = None,
+    db: Any = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    _ = db_instance
+    _ = db
     if not keys or limit <= 0:
         return []
 
