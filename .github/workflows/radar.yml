@@ -35,6 +35,7 @@ jobs:
           if [ -f .state_branch/data/estado.db ]; then
             cp .state_branch/data/estado.db data/estado.db
           fi
+          rm -rf .state_branch
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -64,10 +65,20 @@ jobs:
           if [ ! -f data/estado.db ]; then
             exit 0
           fi
+          cp data/estado.db /tmp/estado.db
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin state-db || true
-          git checkout -B state-db
+
+          if git ls-remote --heads origin state-db | grep -q state-db; then
+            git fetch origin state-db
+            git checkout -B state-db origin/state-db
+          else
+            git checkout --orphan state-db
+            git rm -rf --cached . >/dev/null 2>&1 || true
+          fi
+
+          mkdir -p data
+          cp /tmp/estado.db data/estado.db
           git add -f data/estado.db
           if ! git diff --cached --quiet; then
             git commit -m "chore: update radar state [skip ci]"
