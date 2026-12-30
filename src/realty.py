@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from . import db
+from .db import RadarDB
 
 BASE_URL = (
     os.getenv("REALTY_API_URL", "https://idealista.realtyapi.io").strip()
@@ -15,73 +15,95 @@ BASE_URL = (
 
 
 class RealtyPool:
-    def __init__(self, keys: list[str], timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        keys: list[str],
+        db: RadarDB | None = None,
+        base_url: str | None = None,
+        timeout: float = 30.0,
+    ) -> None:
         self.keys = [k.strip() for k in keys if k and k.strip()][:5]
+        self.db = db
+        self.base_url = (base_url or BASE_URL).strip().rstrip("/")
         self.timeout = timeout
         self.idx = 0
         self.dead: set[str] = set()
+        self.client = httpx.Client(timeout=self.timeout)
 
     @property
     def alive_count(self) -> int:
         return max(0, len(self.keys) - len(self.dead))
 
+    def close(self) -> None:
+        self.client.close()
+
+    def _quarantine(self, key: str, reason: str, cooldown_seconds: float) -> None:
+        if self.db is not None:
+            self.db.quarantine_key(key, reason=reason, cooldown_seconds=cooldown_seconds)
+
+    def _mark_ok(self, key: str) -> None:
+        if self.db is not None:
+            self.db.mark_key_ok(key)
+
     def get(self, ruta: str, params: dict[str, Any]) -> dict[str, Any]:
         if not self.keys:
             raise RuntimeError("No hay claves de RealtyAPI configuradas.")
 
-        url = f"{BASE_URL.rstrip('/')}/{ruta.lstrip('/')}"
+        url = f"{self.base_url}/{ruta.lstrip('/')}"
         clean_params = {k: v for k, v in params.items() if v is not None}
 
-        with httpx.Client(timeout=self.timeout) as client:
-            for pasada in range(2):
-                hubo_429 = False
-                intentadas = 0
+        for pasada in range(2):
+            hubo_429 = False
+            intentadas = 0
 
-                for offset in range(len(self.keys)):
-                    k_idx = (self.idx + offset) % len(self.keys)
-                    key = self.keys[k_idx]
-                    if key in self.dead:
-                        continue
-
-                    intentadas += 1
-                    try:
-                        resp = client.get(
-                            url,
-                            params=clean_params,
-                            headers={"x-realtyapi-key": key},
-                        )
-                    except httpx.HTTPError:
-                        db.quarantine_key(key, reason="http_error", ttl_seconds=900)
-                        continue
-
-                    code = resp.status_code
-
-                    if code == 200:
-                        self.idx = (k_idx + 1) % len(self.keys)
-                        db.mark_key_ok(key)
-                        return resp.json()
-                    if code in (401, 402, 403):
-                        self.dead.add(key)
-                        db.quarantine_key(key, reason=f"http_{code}", ttl_seconds=3600)
-                        continue
-                    if code == 429:
-                        hubo_429 = True
-                        db.quarantine_key(key, reason="http_429", ttl_seconds=1800)
-                        continue
-                    raise RuntimeError(f"RealtyAPI {code}: {resp.text[:180]}")
-
-                if intentadas == 0:
-                    break
-                if hubo_429 and pasada == 0:
-                    self.idx = (self.idx + 1) % len(self.keys)
-                    time.sleep(3.0)
+            for offset in range(len(self.keys)):
+                k_idx = (self.idx + offset) % len(self.keys)
+                key = self.keys[k_idx]
+                if key in self.dead:
                     continue
+                if self.db is not None and not self.db.is_key_available(key):
+                    continue
+
+                intentadas += 1
+                try:
+                    resp = self.client.get(
+                        url,
+                        params=clean_params,
+                        headers={"x-realtyapi-key": key},
+                    )
+                except httpx.HTTPError:
+                    self._quarantine(key, reason="http_error", cooldown_seconds=900.0)
+                    continue
+
+                code = resp.status_code
+
+                if code == 200:
+                    self.idx = (k_idx + 1) % len(self.keys)
+                    self._mark_ok(key)
+                    data = resp.json()
+                    return data if isinstance(data, dict) else {"items": data}
+                if code in (401, 402, 403):
+                    self.dead.add(key)
+                    self._quarantine(key, reason=f"http_{code}", cooldown_seconds=3600.0)
+                    continue
+                if code == 429:
+                    hubo_429 = True
+                    self._quarantine(key, reason="http_429", cooldown_seconds=1800.0)
+                    continue
+                raise RuntimeError(f"RealtyAPI {code}: {resp.text[:180]}")
+
+            if intentadas == 0:
                 break
+            if hubo_429 and pasada == 0:
+                self.idx = (self.idx + 1) % len(self.keys)
+                time.sleep(3.0)
+                continue
+            break
 
         motivo = (
             "agotadas o rechazadas"
             if len(self.dead) >= len(self.keys)
-            else "limitadas (429)"
+            else "limitadas o en cuarentena (429)"
         )
         raise RuntimeError(f"Todas las claves RealtyAPI ({len(self.keys)}) {motivo}.")
 
@@ -117,56 +139,55 @@ def es_ficha_valida(ficha: Any) -> bool:
     )
 
 
-def _extraer_fotos(raw: dict[str, Any]) -> list[str]:
-    fotos: list[str] = []
-    multimedia = raw.get("multimedia")
-    if isinstance(multimedia, dict):
-        images = multimedia.get("images")
-        if isinstance(images, list):
-            for img in images:
-                if isinstance(img, dict) and img.get("url"):
-                    fotos.append(str(img["url"]))
-    return fotos
+def _safe_dict(raw: dict[str, Any], key: str) -> dict[str, Any]:
+    val = raw.get(key)
+    return val if isinstance(val, dict) else {}
 
 
-def _normalizar_ficha(raw: dict[str, Any], zona: str, distrito: str) -> dict[str, Any]:
+def _normalizar_ficha(raw: dict[str, Any], zona: str) -> dict[str, Any]:
     raiz = (
         raw.get("detail")
         if isinstance(raw.get("detail"), dict)
         else (raw.get("data") if isinstance(raw.get("data"), dict) else raw)
     )
+    price_info = _safe_dict(raiz, "priceInfo")
+    suggested = _safe_dict(raiz, "suggestedTexts")
+
     prop_id = str(raiz.get("propertyCode") or raiz.get("id") or "").strip()
-    price = raiz.get("price") or (
-        raiz.get("priceInfo", {}).get("amount")
-        if isinstance(raiz.get("priceInfo"), dict)
-        else None
-    )
-    size = raiz.get("size") or raiz.get("constructedArea")
+    price = raiz.get("price") if raiz.get("price") is not None else price_info.get("amount")
+    size = raiz.get("size") if raiz.get("size") is not None else raiz.get("constructedArea")
     address = str(raiz.get("address") or "").strip()
     neighborhood = str(raiz.get("neighborhood") or "").strip()
     url = str(
         raiz.get("url")
         or (f"https://www.idealista.com/inmueble/{prop_id}/" if prop_id else "")
     )
-    titulo = (
-        raiz.get("suggestedTexts", {}).get("title")
-        if isinstance(raiz.get("suggestedTexts"), dict)
-        else None
-    ) or raiz.get("title") or address or prop_id
+
+    photos: list[str] = []
+    multimedia = _safe_dict(raiz, "multimedia")
+    images = multimedia.get("images")
+    if isinstance(images, list):
+        for img in images:
+            if isinstance(img, dict) and img.get("url"):
+                photos.append(str(img["url"]))
+
+    title = suggested.get("title") or raiz.get("title") or address or prop_id
 
     return {
         "id": prop_id,
         "propertyCode": prop_id,
-        "title": str(titulo),
+        "title": str(title),
         "address": address,
-        "district": distrito,
-        "zone": zona,
+        "district": zona,
         "neighborhood": neighborhood,
         "price": price,
         "size": size,
         "rooms": raiz.get("rooms"),
+        "floor": raiz.get("floor"),
+        "latitude": raiz.get("latitude"),
+        "longitude": raiz.get("longitude"),
         "url": url,
-        "photos": _extraer_fotos(raiz),
+        "photos": photos,
         "description": str(raiz.get("description") or ""),
         "raw": raiz,
     }
@@ -174,68 +195,68 @@ def _normalizar_ficha(raw: dict[str, Any], zona: str, distrito: str) -> dict[str
 
 def fetch_properties(
     keys: list[str],
-    db: Any = None,
+    db: RadarDB | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    _ = db
-    if not keys or limit <= 0:
+    base_url = (os.getenv("REALTY_API_URL") or BASE_URL).strip()
+    loc_arganzuela = (os.getenv("REALTY_LOC_ARGANZUELA") or "").strip()
+    loc_puerta_angel = (os.getenv("REALTY_LOC_PUERTA_ANGEL") or "").strip()
+    ruta = (os.getenv("REALTY_SEARCH_PATH") or "/search").strip()
+
+    zonas: list[tuple[str, str, bool]] = []
+    if loc_arganzuela:
+        zonas.append(("Arganzuela", loc_arganzuela, False))
+    if loc_puerta_angel:
+        zonas.append(("Latina", loc_puerta_angel, True))
+
+    if not zonas or not keys or limit <= 0:
         return []
 
-    loc_arg = (os.getenv("REALTY_LOC_ARGANZUELA") or "").strip()
-    loc_lat = (os.getenv("REALTY_LOC_PUERTA_ANGEL") or "").strip()
-
-    zonas: list[tuple[str, str, str, bool]] = []
-    if loc_arg:
-        zonas.append(("Arganzuela", "arganzuela", loc_arg, False))
-    if loc_lat:
-        zonas.append(("Latina", "latina", loc_lat, True))
-    if not zonas:
-        return []
-
-    pool = RealtyPool(keys=keys)
+    pool = RealtyPool(keys=keys, db=db, base_url=base_url)
     resultados: list[dict[str, Any]] = []
     vistos: set[str] = set()
 
-    ruta = (os.getenv("REALTY_SEARCH_PATH") or "/search").strip()
+    try:
+        for zona, location_id, filtrar_barrio in zonas:
+            if len(resultados) >= limit or pool.alive_count == 0:
+                break
 
-    for distrito, zona, location_id, filtrar_barrio in zonas:
-        if len(resultados) >= limit or pool.alive_count == 0:
-            break
+            resp = pool.get(
+                ruta,
+                {
+                    "locationId": location_id,
+                    "operation": "sale",
+                    "propertyType": "homes",
+                    "numPage": "1",
+                    "maxItems": str(min(max(limit - len(resultados), 10), 40)),
+                },
+            )
 
-        payload = pool.get(
-            ruta,
-            {
-                "locationId": location_id,
-                "operation": "sale",
-                "propertyType": "homes",
-                "numPage": "1",
-                "maxItems": str(min(max(limit, 10), 40)),
-            },
-        )
+            elementos: list[dict[str, Any]] = []
+            buscar_anuncios(resp, elementos)
 
-        anuncios: list[dict[str, Any]] = []
-        buscar_anuncios(payload, anuncios)
-
-        for raw in anuncios:
-            if not es_ficha_valida(raw):
-                continue
-
-            if filtrar_barrio:
-                texto = " ".join(
-                    str(raw.get(k) or "")
-                    for k in ("neighborhood", "address", "title", "description")
-                ).lower()
-                if "puerta del ángel" not in texto and "puerta del angel" not in texto:
+            for raw in elementos:
+                if not es_ficha_valida(raw):
                     continue
 
-            ficha = _normalizar_ficha(raw, zona=zona, distrito=distrito)
-            pid = ficha["id"]
-            if not pid or pid in vistos:
-                continue
-            vistos.add(pid)
-            resultados.append(ficha)
+                if filtrar_barrio:
+                    texto_barrio = " ".join(
+                        str(raw.get(k) or "")
+                        for k in ("neighborhood", "address", "title", "description")
+                    ).lower()
+                    if "puerta del ángel" not in texto_barrio and "puerta del angel" not in texto_barrio:
+                        continue
 
-            if len(resultados) >= limit:
-                break
+                ficha = _normalizar_ficha(raw, zona)
+                pid = ficha["id"]
+                if not pid or pid in vistos:
+                    continue
+                vistos.add(pid)
+                resultados.append(ficha)
+
+                if len(resultados) >= limit:
+                    break
+    finally:
+        pool.close()
 
     return resultados
