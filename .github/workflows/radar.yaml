@@ -51,6 +51,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install httpx
 
+      - name: Check required config
+        env:
+          REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
+          REALTY_API_URL: ${{ vars.REALTY_API_URL || secrets.REALTY_API_URL }}
+          REALTY_LOC_ARGANZUELA: ${{ vars.REALTY_LOC_ARGANZUELA || secrets.REALTY_LOC_ARGANZUELA }}
+          REALTY_LOC_PUERTA_ANGEL: ${{ vars.REALTY_LOC_PUERTA_ANGEL || secrets.REALTY_LOC_PUERTA_ANGEL }}
+        run: |
+          if [ -z "${REALTY_API_URL:-}" ]; then
+            echo "::warning::Falta REALTY_API_URL (ni en vars ni en secrets); no se consultará RealtyAPI."
+          fi
+          if [ -z "${REALTY_KEYS:-}" ]; then
+            echo "::warning::Falta REALTY_KEYS en secrets; no se consultará RealtyAPI."
+          fi
+          if [ -z "${REALTY_LOC_ARGANZUELA:-}" ] && [ -z "${REALTY_LOC_PUERTA_ANGEL:-}" ]; then
+            echo "::warning::Faltan REALTY_LOC_ARGANZUELA y REALTY_LOC_PUERTA_ANGEL; revisa las variables de zona."
+          fi
+
       - name: Run pipeline
         env:
           REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
