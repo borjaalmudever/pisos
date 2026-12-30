@@ -1,93 +1,84 @@
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
 import httpx
 
-BASE_URL = "https://idealista.realtyapi.io"
+from src.db import RadarDB
 
 
-class RealtyPool:
-    def __init__(self, keys: list[str], timeout: float = 30.0) -> None:
-        self.keys = [k.strip() for k in keys if k and k.strip()][:5]
-        self.timeout = timeout
-        self.idx = 0
-        self.dead: set[str] = set()
+def fetch_properties(
+    keys: list[str],
+    db: RadarDB | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """
+    Consulta RealtyAPI rotando entre claves disponibles (no en cuarentena).
+    Ajusta URL, headers y payload a tu contrato exacto de RealtyAPI.
+    """
+    endpoint = (os.getenv("REALTY_API_URL") or "").strip()
+    if not endpoint or not keys:
+        return []
 
-    @property
-    def alive_count(self) -> int:
-        return max(0, len(self.keys) - len(self.dead))
+    usable_keys = [k for k in keys if (db is None or db.is_key_available(k))]
+    if not usable_keys:
+        return []
 
-    def get(self, ruta: str, params: dict[str, Any]) -> dict[str, Any]:
-        if not self.keys:
-            raise RuntimeError("No hay claves de RealtyAPI configuradas.")
+    last_error: str | None = None
 
-        url = f"{BASE_URL}/{ruta.lstrip('/')}"
-        clean_params = {k: v for k, v in params.items() if v is not None}
+    with httpx.Client(timeout=25.0) as client:
+        for key in usable_keys:
+            try:
+                # Ejemplo de cabecera/parámetro: adapta a tu src/realty.py actual
+                resp = client.get(
+                    endpoint,
+                    headers={"X-RapidAPI-Key": key},
+                    params={"limit": limit},
+                )
 
-        with httpx.Client(timeout=self.timeout) as client:
-            for pasada in range(2):
-                hubo_429 = False
-                intentadas = 0
+                if resp.status_code == 200:
+                    if db is not None:
+                        db.mark_key_ok(key)
+                    data = resp.json()
+                    if isinstance(data, list):
+                        return data[:limit]
+                    if isinstance(data, dict):
+                        items = data.get("items") or data.get("elementList") or data.get("results") or []
+                        if isinstance(items, list):
+                            return items[:limit]
+                    return []
 
-                for offset in range(len(self.keys)):
-                    k_idx = (self.idx + offset) % len(self.keys)
-                    key = self.keys[k_idx]
-                    if key in self.dead:
-                        continue
-
-                    intentadas += 1
-                    resp = client.get(url, params=clean_params, headers={"x-realtyapi-key": key})
-                    code = resp.status_code
-
-                    if code == 200:
-                        self.idx = (k_idx + 1) % len(self.keys)
-                        return resp.json()
-                    if code in (401, 402, 403):
-                        self.dead.add(key)
-                        continue
-                    if code == 429:
-                        hubo_429 = True
-                        continue
-                    raise RuntimeError(f"RealtyAPI {code}: {resp.text[:180]}")
-
-                if intentadas == 0:
-                    break
-                if hubo_429 and pasada == 0:
-                    self.idx = (self.idx + 1) % len(self.keys)
-                    time.sleep(3.0)
+                if resp.status_code in (401, 403):
+                    last_error = f"HTTP {resp.status_code}"
+                    if db is not None:
+                        db.quarantine_key(key, reason=last_error, cooldown_seconds=86400.0)
                     continue
-                break
 
-        motivo = "agotadas o rechazadas" if len(self.dead) >= len(self.keys) else "limitadas (429)"
-        raise RuntimeError(f"Todas las claves RealtyAPI ({len(self.keys)}) {motivo}.")
+                if resp.status_code == 429:
+                    last_error = "HTTP 429 rate limit/quota"
+                    if db is not None:
+                        db.quarantine_key(key, reason=last_error, cooldown_seconds=21600.0)
+                    continue
 
+                if resp.status_code >= 500:
+                    last_error = f"HTTP {resp.status_code} server error"
+                    if db is not None:
+                        db.quarantine_key(key, reason=last_error, cooldown_seconds=1800.0)
+                    continue
 
-def buscar_anuncios(obj: Any, out: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if isinstance(obj, dict):
-        if obj.get("propertyCode"):
-            out.append(obj)
-        else:
-            for v in obj.values():
-                buscar_anuncios(v, out)
-    elif isinstance(obj, list):
-        for item in obj:
-            buscar_anuncios(item, out)
-    return out
+                last_error = f"HTTP {resp.status_code}"
 
+            except httpx.TimeoutException:
+                last_error = "timeout"
+                if db is not None:
+                    db.quarantine_key(key, reason=last_error, cooldown_seconds=900.0)
+            except Exception as exc:
+                last_error = f"error: {type(exc).__name__}"
+                if db is not None:
+                    db.quarantine_key(key, reason=last_error, cooldown_seconds=900.0)
 
-def es_ficha_valida(ficha: Any) -> bool:
-    if not isinstance(ficha, dict):
-        return False
-    raiz = ficha.get("detail") if isinstance(ficha.get("detail"), dict) else (
-        ficha.get("data") if isinstance(ficha.get("data"), dict) else ficha
-    )
-    if not isinstance(raiz, dict) or not raiz:
-        return False
-    return bool(
-        raiz.get("propertyCode")
-        or raiz.get("price")
-        or raiz.get("description")
-        or len(raiz) >= 3
-    )
+    if last_error:
+        print(f"REALTY_WARN all_keys_failed last_error={last_error} ts={int(time.time())}")
+    return []
