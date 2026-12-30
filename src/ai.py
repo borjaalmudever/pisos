@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
@@ -13,6 +14,9 @@ MODELOS_GEMINI = [
 ]
 MODELO_CLAUDE = "claude-haiku-5-5"
 
+DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_CLAUDE_URL = "https://api.anthropic.com/v1/messages"
+
 CAMPOS_PESADOS = {
     "multimedia",
     "images",
@@ -21,6 +25,15 @@ CAMPOS_PESADOS = {
     "virtual3DTours",
     "energyCertification",
 }
+
+
+def _normalizar_url(raw: str | None, fallback: str) -> str:
+    val = (raw or "").strip().rstrip("/")
+    if not val:
+        return fallback
+    if not val.startswith(("http://", "https://")):
+        return f"https://{val}"
+    return val
 
 
 def _limpiar_ficha(obj: Any) -> Any:
@@ -59,15 +72,19 @@ def analizar_con_fallback(
     prompt = _build_prompt(ficha, mediana)
     fallos: list[str] = []
 
+    gemini_base = _normalizar_url(os.environ.get("GEMINI_BASE_URL"), DEFAULT_GEMINI_BASE)
+    claude_url = _normalizar_url(os.environ.get("CLAUDE_API_URL"), DEFAULT_CLAUDE_URL)
+
     with httpx.Client(timeout=45.0) as client:
         if gemini_key:
             for modelo in MODELOS_GEMINI:
+                url = f"{gemini_base}/models/{modelo}:generateContent"
                 payload: dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}]}
                 if modelo.startswith("gemini-"):
                     payload["generationConfig"] = {"responseMimeType": "application/json"}
                 try:
                     resp = client.post(
-                        f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){modelo}:generateContent",
+                        url,
                         headers={"x-goog-api-key": gemini_key},
                         json=payload,
                     )
@@ -101,7 +118,7 @@ def analizar_con_fallback(
         if claude_key:
             try:
                 resp = client.post(
-                    "[https://api.anthropic.com/v1/messages](https://api.anthropic.com/v1/messages)",
+                    claude_url,
                     headers={
                         "x-api-key": claude_key,
                         "anthropic-version": "2023-06-01",
