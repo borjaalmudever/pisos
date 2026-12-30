@@ -115,6 +115,8 @@ def es_ficha_valida(ficha: Any) -> bool:
         or raiz.get("description")
         or len(raiz) >= 3
     )
+
+
 def _extraer_fotos(raw: dict[str, Any]) -> list[str]:
     fotos: list[str] = []
     multimedia = raw.get("multimedia")
@@ -172,10 +174,10 @@ def _normalizar_ficha(raw: dict[str, Any], zona: str, distrito: str) -> dict[str
 
 def fetch_properties(
     keys: list[str],
-    db: Any,  # mantenido por compatibilidad con src/main.py
+    db_instance: Any = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    _ = db
+    _ = db_instance
     if not keys or limit <= 0:
         return []
 
@@ -194,7 +196,6 @@ def fetch_properties(
     resultados: list[dict[str, Any]] = []
     vistos: set[str] = set()
 
-    # Ajusta `ruta` / `params` si tu plan de RealtyAPI usa otro path o query.
     ruta = (os.getenv("REALTY_SEARCH_PATH") or "/search").strip()
 
     for distrito, zona, location_id, filtrar_barrio in zonas:
