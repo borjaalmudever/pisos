@@ -1,0 +1,50 @@
+name: Informe Idealista Madrid
+
+on:
+  schedule:
+    - cron: "0 7 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      max_fichas:
+        description: "Máximo de fichas nuevas a analizar"
+        required: false
+        default: "40"
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Restaurar estado SQLite
+        uses: actions/cache@v4
+        with:
+          path: data/estado.db
+          key: idealista-estado-${{ github.run_id }}
+          restore-keys: |
+            idealista-estado-
+
+      - name: Ejecutar informe
+        env:
+          REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          CLAUDE_KEY: ${{ secrets.CLAUDE_KEY }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAX_FICHAS: ${{ github.event.inputs.max_fichas || '40' }}
+        run: python -m src.main
