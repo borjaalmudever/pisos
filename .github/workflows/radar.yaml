@@ -54,6 +54,10 @@ jobs:
       - name: Run pipeline
         env:
           REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
+          REALTY_API_URL: ${{ vars.REALTY_API_URL || secrets.REALTY_API_URL }}
+          REALTY_API_HOST: ${{ vars.REALTY_API_HOST || secrets.REALTY_API_HOST }}
+          REALTY_LOC_ARGANZUELA: ${{ vars.REALTY_LOC_ARGANZUELA || secrets.REALTY_LOC_ARGANZUELA }}
+          REALTY_LOC_PUERTA_ANGEL: ${{ vars.REALTY_LOC_PUERTA_ANGEL || secrets.REALTY_LOC_PUERTA_ANGEL }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           CLAUDE_KEY: ${{ secrets.CLAUDE_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
