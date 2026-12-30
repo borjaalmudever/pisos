@@ -128,6 +128,19 @@ def _recortar(texto: Any, max_chars: int = 220) -> str:
     return limpio[: max_chars - 1].rstrip() + "…"
 
 
+def _ubicacion_corta(p: dict[str, Any]) -> str:
+    partes = [
+        str(p.get(k) or "").strip()
+        for k in ("barrio", "distrito")
+        if str(p.get(k) or "").strip()
+    ]
+    unicos: list[str] = []
+    for part in partes:
+        if part.lower() not in {x.lower() for x in unicos}:
+            unicos.append(part)
+    return ", ".join(unicos) if unicos else "Madrid"
+
+
 def _formatear_tarjeta_tg(
     p: dict[str, Any],
     idx: int,
@@ -139,18 +152,28 @@ def _formatear_tarjeta_tg(
     titulo = _esc(_recortar(p.get("titulo") or "Inmueble", 95))
     cabecera = f'<a href="{url_segura}">{titulo}</a>' if url_segura else f"<b>{titulo}</b>"
 
+    precio_num = _to_float(p.get("precio"))
+    m2_num = _to_float(p.get("m2"))
+    precio_str = f"<b>{_fmt_num(precio_num)} €</b>" if precio_num is not None else "precio ?"
+    m2_str = f"{_fmt_num(m2_num, 1)} m²" if m2_num is not None else "m² ?"
+    ubicacion = _esc(_ubicacion_corta(p))
+
+    if motivo_duda is not None:
+        return "\n".join(
+            [
+                f"• {cabecera}",
+                f"  💶 {precio_str} · 📐 {m2_str} · 📍 {ubicacion} · <i>{_esc(motivo_duda)}</i>",
+            ]
+        )
+
     score_num = _to_float(p.get("puntuacion"))
     score_txt = f" <code>{int(score_num)}/100</code>" if score_num is not None else ""
     dup_tag = " <i>(posible duplicado)</i>" if es_duplicado else ""
 
-    precio_num = _to_float(p.get("precio"))
-    m2_num = _to_float(p.get("m2"))
-    precio_str = f"<b>{_fmt_num(precio_num)} €</b>" if precio_num is not None else "precio ?"
     pm2_str = ""
     if precio_num and m2_num and m2_num > 0:
         pm2_str = f" ({_fmt_num(precio_num / m2_num)} €/m²)"
 
-    m2_str = f"{_fmt_num(m2_num, 1)} m²" if m2_num is not None else "m² ?"
     hab_str = f"{_fmt_num(p.get('habitaciones'))} hab." if p.get("habitaciones") is not None else "hab. ?"
     planta_str = _fmt_planta(p.get("planta"))
 
@@ -167,11 +190,8 @@ def _formatear_tarjeta_tg(
 
     lineas = [
         f"{badge} {idx}. {cabecera}{score_txt}{dup_tag}",
-        f"💶 {precio_str}{pm2_str} · 📐 {m2_str} · 🛏 {hab_str} · 🏢 {planta_str} · {pk_str}{cee_str}",
+        f"💶 {precio_str}{pm2_str} · 📐 {m2_str} · 📍 {ubicacion} · 🛏 {hab_str} · 🏢 {planta_str} · {pk_str}{cee_str}",
     ]
-
-    if motivo_duda:
-        lineas.append(f"🔎 <b>Revisar:</b> {_esc(motivo_duda)}")
 
     resumen = _recortar(p.get("resumen"), 240)
     if resumen:
@@ -192,9 +212,11 @@ def _formatear_tarjeta_tg(
 
 
 def _motivo_duda(p: dict[str, Any]) -> str:
+    if p.get("_motivo_duda"):
+        return str(p["_motivo_duda"])
     precio = _to_float(p.get("precio"))
     if precio and precio > 400_000 and p.get("parking") is None:
-        return "confirmar plaza de garaje (obligatoria > 400.000 €)"
+        return "confirmar garaje (>400k)"
     faltan = [
         etiqueta
         for campo, etiqueta in (
@@ -206,8 +228,8 @@ def _motivo_duda(p: dict[str, Any]) -> str:
         if p.get(campo) is None
     ]
     if faltan:
-        return "falta confirmar " + ", ".join(faltan[:2])
-    return "revisar datos del anuncio"
+        return "falta " + ", ".join(faltan[:2])
+    return "revisar datos"
 
 
 def _construir_cabecera(
@@ -278,8 +300,8 @@ def enviar_informe_telegram(
         bloques.append("📭 <i>Hoy no hay pisos nuevos que encajen con tus criterios.</i>")
 
     if dudosos:
-        bloques.append("🤔 <b>POR CONFIRMAR ANTES DE DESCARTAR</b>")
-        for i, p in enumerate(dudosos[:10], start=1):
+        bloques.append("🤔 <b>POR CONFIRMAR</b>")
+        for i, p in enumerate(dudosos[:12], start=1):
             bloques.append(_formatear_tarjeta_tg(p, idx=i, motivo_duda=_motivo_duda(p)))
 
     if errores:
@@ -288,7 +310,7 @@ def enviar_informe_telegram(
         )
 
     mensajes = _trocear_bloques(bloques)
-    api_url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){token}/sendMessage"
+    api_url = f"https://api.telegram.org/bot{token}/sendMessage"
 
     with httpx.Client(timeout=20.0) as client:
         for msg in mensajes:
