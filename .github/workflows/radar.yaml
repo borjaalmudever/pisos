@@ -11,6 +11,10 @@ on:
         description: "Máximo de pendientes IA a reintentar"
         required: false
         default: "15"
+      time_budget_seconds:
+        description: "Presupuesto de tiempo en segundos"
+        required: false
+        default: "240"
 
 permissions:
   contents: write
@@ -58,6 +62,7 @@ jobs:
           CLAUDE_API_URL: ${{ vars.CLAUDE_API_URL }}
           MAX_FICHAS: ${{ inputs.max_fichas || '20' }}
           MAX_PENDIENTES: ${{ inputs.max_pendientes || '15' }}
+          TIME_BUDGET_SECONDS: ${{ inputs.time_budget_seconds || '240' }}
         run: python -m src.main
 
       - name: Persist SQLite state to state-db branch
