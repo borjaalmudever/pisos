@@ -115,3 +115,126 @@ def es_ficha_valida(ficha: Any) -> bool:
         or raiz.get("description")
         or len(raiz) >= 3
     )
+def _extraer_fotos(raw: dict[str, Any]) -> list[str]:
+    fotos: list[str] = []
+    multimedia = raw.get("multimedia")
+    if isinstance(multimedia, dict):
+        images = multimedia.get("images")
+        if isinstance(images, list):
+            for img in images:
+                if isinstance(img, dict) and img.get("url"):
+                    fotos.append(str(img["url"]))
+    return fotos
+
+
+def _normalizar_ficha(raw: dict[str, Any], zona: str, distrito: str) -> dict[str, Any]:
+    raiz = (
+        raw.get("detail")
+        if isinstance(raw.get("detail"), dict)
+        else (raw.get("data") if isinstance(raw.get("data"), dict) else raw)
+    )
+    prop_id = str(raiz.get("propertyCode") or raiz.get("id") or "").strip()
+    price = raiz.get("price") or (
+        raiz.get("priceInfo", {}).get("amount")
+        if isinstance(raiz.get("priceInfo"), dict)
+        else None
+    )
+    size = raiz.get("size") or raiz.get("constructedArea")
+    address = str(raiz.get("address") or "").strip()
+    neighborhood = str(raiz.get("neighborhood") or "").strip()
+    url = str(
+        raiz.get("url")
+        or (f"https://www.idealista.com/inmueble/{prop_id}/" if prop_id else "")
+    )
+    titulo = (
+        raiz.get("suggestedTexts", {}).get("title")
+        if isinstance(raiz.get("suggestedTexts"), dict)
+        else None
+    ) or raiz.get("title") or address or prop_id
+
+    return {
+        "id": prop_id,
+        "propertyCode": prop_id,
+        "title": str(titulo),
+        "address": address,
+        "district": distrito,
+        "zone": zona,
+        "neighborhood": neighborhood,
+        "price": price,
+        "size": size,
+        "rooms": raiz.get("rooms"),
+        "url": url,
+        "photos": _extraer_fotos(raiz),
+        "description": str(raiz.get("description") or ""),
+        "raw": raiz,
+    }
+
+
+def fetch_properties(
+    keys: list[str],
+    db: Any,  # mantenido por compatibilidad con src/main.py
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    _ = db
+    if not keys or limit <= 0:
+        return []
+
+    loc_arg = (os.getenv("REALTY_LOC_ARGANZUELA") or "").strip()
+    loc_lat = (os.getenv("REALTY_LOC_PUERTA_ANGEL") or "").strip()
+
+    zonas: list[tuple[str, str, str, bool]] = []
+    if loc_arg:
+        zonas.append(("Arganzuela", "arganzuela", loc_arg, False))
+    if loc_lat:
+        zonas.append(("Latina", "latina", loc_lat, True))
+    if not zonas:
+        return []
+
+    pool = RealtyPool(keys=keys)
+    resultados: list[dict[str, Any]] = []
+    vistos: set[str] = set()
+
+    # Ajusta `ruta` / `params` si tu plan de RealtyAPI usa otro path o query.
+    ruta = (os.getenv("REALTY_SEARCH_PATH") or "/search").strip()
+
+    for distrito, zona, location_id, filtrar_barrio in zonas:
+        if len(resultados) >= limit or pool.alive_count == 0:
+            break
+
+        payload = pool.get(
+            ruta,
+            {
+                "locationId": location_id,
+                "operation": "sale",
+                "propertyType": "homes",
+                "numPage": "1",
+                "maxItems": str(min(max(limit, 10), 40)),
+            },
+        )
+
+        anuncios: list[dict[str, Any]] = []
+        buscar_anuncios(payload, anuncios)
+
+        for raw in anuncios:
+            if not es_ficha_valida(raw):
+                continue
+
+            if filtrar_barrio:
+                texto = " ".join(
+                    str(raw.get(k) or "")
+                    for k in ("neighborhood", "address", "title", "description")
+                ).lower()
+                if "puerta del ángel" not in texto and "puerta del angel" not in texto:
+                    continue
+
+            ficha = _normalizar_ficha(raw, zona=zona, distrito=distrito)
+            pid = ficha["id"]
+            if not pid or pid in vistos:
+                continue
+            vistos.add(pid)
+            resultados.append(ficha)
+
+            if len(resultados) >= limit:
+                break
+
+    return resultados
