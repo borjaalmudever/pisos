@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import re
 from typing import Any
+
+from .db import parse_floor
 
 MAX_PRICE = 620_000
 MIN_SIZE = 80.0
@@ -13,13 +16,27 @@ FORBIDDEN_ENERGY = {"E", "F", "G"}
 FORBIDDEN_TEXT_TERMS = (
     "nuda propiedad",
     "okupado",
-    "ocupado",
+    "inquiokupa",
     "alquilado con inquilino",
     "reforma integral",
     "reforma considerable",
     "a reformar por completo",
     "derribo",
 )
+
+_OCCUPIED_RE = re.compile(
+    r"(?<!no\s)(?<!sin\s)(?<!no está\s)(?<!no esta\s)(?<!des)\bocupad[oa]s?\b",
+    re.IGNORECASE,
+)
+
+
+def _find_forbidden_term(text: str) -> str | None:
+    for term in FORBIDDEN_TEXT_TERMS:
+        if term in text:
+            return term
+    if _OCCUPIED_RE.search(text):
+        return "ocupado"
+    return None
 
 
 def hard_filter(prop: dict[str, Any]) -> tuple[str, str]:
@@ -70,12 +87,8 @@ def hard_filter(prop: dict[str, Any]) -> tuple[str, str]:
     floor = prop.get("floor")
     if floor is None:
         return "missing_data", "sin planta"
-    try:
-        floor_int = int(floor)
-    except (TypeError, ValueError):
-        floor_str = str(floor).strip().lower()
-        if any(k in floor_str for k in ("bajo", "sótano", "sotano", "semisótano", "semisotano", "bj", "en")):
-            return "rejected_hard", f"planta no valida ({floor})"
+    floor_int = parse_floor(floor)
+    if floor_int is None:
         return "missing_data", f"planta ambigua ({floor})"
     if floor_int < MIN_FLOOR:
         return "rejected_hard", f"planta {floor_int} < {MIN_FLOOR}"
@@ -103,8 +116,8 @@ def hard_filter(prop: dict[str, Any]) -> tuple[str, str]:
         str(prop.get(k) or "")
         for k in ("title", "description", "statusText", "housingType")
     ).lower()
-    for term in FORBIDDEN_TEXT_TERMS:
-        if term in text:
-            return "rejected_hard", f"texto bloqueado: {term}"
+    blocked = _find_forbidden_term(text)
+    if blocked:
+        return "rejected_hard", f"texto bloqueado: {blocked}"
 
     return "pass", ""
