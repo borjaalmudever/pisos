@@ -16,12 +16,17 @@ on:
         required: false
         default: "240"
 
+concurrency:
+  group: radar-state
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
   run-radar:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -49,7 +54,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install httpx
+          pip install -r requirements.txt
 
       - name: Check required config
         env:
@@ -59,7 +64,7 @@ jobs:
           REALTY_LOC_PUERTA_ANGEL: ${{ vars.REALTY_LOC_PUERTA_ANGEL || secrets.REALTY_LOC_PUERTA_ANGEL }}
         run: |
           if [ -z "${REALTY_API_URL:-}" ]; then
-            echo "::warning::Falta REALTY_API_URL (ni en vars ni en secrets); no se consultará RealtyAPI."
+            echo "::warning::Falta REALTY_API_URL (ni en vars ni en secrets); se usará el valor por defecto."
           fi
           if [ -z "${REALTY_KEYS:-}" ]; then
             echo "::warning::Falta REALTY_KEYS en secrets; no se consultará RealtyAPI."
@@ -73,20 +78,24 @@ jobs:
           REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
           REALTY_API_URL: ${{ vars.REALTY_API_URL || secrets.REALTY_API_URL }}
           REALTY_API_HOST: ${{ vars.REALTY_API_HOST || secrets.REALTY_API_HOST }}
+          REALTY_SEARCH_PATH: ${{ vars.REALTY_SEARCH_PATH || secrets.REALTY_SEARCH_PATH }}
           REALTY_LOC_ARGANZUELA: ${{ vars.REALTY_LOC_ARGANZUELA || secrets.REALTY_LOC_ARGANZUELA }}
           REALTY_LOC_PUERTA_ANGEL: ${{ vars.REALTY_LOC_PUERTA_ANGEL || secrets.REALTY_LOC_PUERTA_ANGEL }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           CLAUDE_KEY: ${{ secrets.CLAUDE_KEY }}
+          GEMINI_BASE_URL: ${{ vars.GEMINI_BASE_URL }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          CLAUDE_API_URL: ${{ vars.CLAUDE_API_URL }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GEMINI_BASE_URL: ${{ vars.GEMINI_BASE_URL }}
-          CLAUDE_API_URL: ${{ vars.CLAUDE_API_URL }}
           MAX_FICHAS: ${{ inputs.max_fichas || '20' }}
           MAX_PENDIENTES: ${{ inputs.max_pendientes || '15' }}
           TIME_BUDGET_SECONDS: ${{ inputs.time_budget_seconds || '240' }}
         run: python -m src.main
 
       - name: Persist SQLite state to state-db branch
+        if: always()
         run: |
           if [ ! -f data/estado.db ]; then
             exit 0
