@@ -27,16 +27,41 @@ jobs:
   run-radar:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
+      REALTY_API_URL: ${{ vars.REALTY_API_URL || secrets.REALTY_API_URL }}
+      REALTY_API_HOST: ${{ vars.REALTY_API_HOST || secrets.REALTY_API_HOST }}
+      REALTY_SEARCH_PATH: ${{ vars.REALTY_SEARCH_PATH || secrets.REALTY_SEARCH_PATH }}
+      REALTY_LOC_ARGANZUELA: ${{ vars.REALTY_LOC_ARGANZUELA || secrets.REALTY_LOC_ARGANZUELA }}
+      REALTY_LOC_PUERTA_ANGEL: ${{ vars.REALTY_LOC_PUERTA_ANGEL || secrets.REALTY_LOC_PUERTA_ANGEL }}
+      GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+      CLAUDE_KEY: ${{ secrets.CLAUDE_KEY }}
+      GEMINI_BASE_URL: ${{ vars.GEMINI_BASE_URL }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+      CLAUDE_API_URL: ${{ vars.CLAUDE_API_URL }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
       - name: Restore state-db branch
+        id: restore-state
         uses: actions/checkout@v4
         with:
           ref: state-db
           path: .state_branch
         continue-on-error: true
+
+      - name: Verify state-db restore
+        if: steps.restore-state.outcome == 'failure'
+        run: |
+          if git ls-remote --heads origin state-db | grep -q state-db; then
+            echo "::error::state-db existe en remoto pero no se pudo restaurar; abortando para no sobrescribir el estado."
+            exit 1
+          fi
+          echo "::warning::state-db aún no existe en remoto; se creará una rama nueva."
 
       - name: Copy SQLite state if exists
         run: |
@@ -57,11 +82,6 @@ jobs:
           pip install -r requirements.txt
 
       - name: Check required config
-        env:
-          REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
-          REALTY_API_URL: ${{ vars.REALTY_API_URL || secrets.REALTY_API_URL }}
-          REALTY_LOC_ARGANZUELA: ${{ vars.REALTY_LOC_ARGANZUELA || secrets.REALTY_LOC_ARGANZUELA }}
-          REALTY_LOC_PUERTA_ANGEL: ${{ vars.REALTY_LOC_PUERTA_ANGEL || secrets.REALTY_LOC_PUERTA_ANGEL }}
         run: |
           if [ -z "${REALTY_API_URL:-}" ]; then
             echo "::warning::Falta REALTY_API_URL (ni en vars ni en secrets); se usará el valor por defecto."
@@ -75,20 +95,6 @@ jobs:
 
       - name: Run pipeline
         env:
-          REALTY_KEYS: ${{ secrets.REALTY_KEYS }}
-          REALTY_API_URL: ${{ vars.REALTY_API_URL || secrets.REALTY_API_URL }}
-          REALTY_API_HOST: ${{ vars.REALTY_API_HOST || secrets.REALTY_API_HOST }}
-          REALTY_SEARCH_PATH: ${{ vars.REALTY_SEARCH_PATH || secrets.REALTY_SEARCH_PATH }}
-          REALTY_LOC_ARGANZUELA: ${{ vars.REALTY_LOC_ARGANZUELA || secrets.REALTY_LOC_ARGANZUELA }}
-          REALTY_LOC_PUERTA_ANGEL: ${{ vars.REALTY_LOC_PUERTA_ANGEL || secrets.REALTY_LOC_PUERTA_ANGEL }}
-          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
-          CLAUDE_KEY: ${{ secrets.CLAUDE_KEY }}
-          GEMINI_BASE_URL: ${{ vars.GEMINI_BASE_URL }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-          CLAUDE_API_URL: ${{ vars.CLAUDE_API_URL }}
-          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAX_FICHAS: ${{ inputs.max_fichas || '20' }}
           MAX_PENDIENTES: ${{ inputs.max_pendientes || '15' }}
           TIME_BUDGET_SECONDS: ${{ inputs.time_budget_seconds || '240' }}
@@ -96,11 +102,18 @@ jobs:
 
       - name: Persist SQLite state to state-db branch
         if: always()
+        env:
+          RESTORE_OUTCOME: ${{ steps.restore-state.outcome }}
         run: |
+          if [ "${RESTORE_OUTCOME}" = "failure" ] && git ls-remote --heads origin state-db | grep -q state-db; then
+            echo "::error::No se restauró state-db; abortando persistencia para no sobrescribir el estado remoto."
+            exit 1
+          fi
           if [ ! -f data/estado.db ]; then
             exit 0
           fi
-          cp data/estado.db /tmp/estado.db
+          STATE_BACKUP="${RUNNER_TEMP:-/tmp}/estado.db"
+          cp data/estado.db "$STATE_BACKUP"
           rm -f data/estado.db data/estado.db-wal data/estado.db-shm
           rm -rf .state_branch
 
@@ -116,7 +129,7 @@ jobs:
           fi
 
           mkdir -p data
-          cp /tmp/estado.db data/estado.db
+          cp "$STATE_BACKUP" data/estado.db
           git add -f data/estado.db
           if ! git diff --cached --quiet; then
             git commit -m "chore: update radar state [skip ci]"
