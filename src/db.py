@@ -2,10 +2,37 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+
+_FLOOR_INT_RE = re.compile(r"^\s*(-?\d+)\s*(?:º|ª|o|a|planta)?\b", re.IGNORECASE)
+
+
+def parse_floor(floor_raw: Any) -> int | None:
+    """Normaliza valores de planta (int o str como '2º', 'bj', 'en', 'sótano')."""
+    if floor_raw is None or isinstance(floor_raw, bool):
+        return None
+    if isinstance(floor_raw, int):
+        return floor_raw
+    if isinstance(floor_raw, float):
+        return int(floor_raw)
+
+    text = str(floor_raw).strip().lower()
+    if not text:
+        return None
+    if any(k in text for k in ("sótano", "sotano", "semisótano", "semisotano")) or text == "ss":
+        return -1
+    if any(k in text for k in ("bajo", "entresuelo", "entreplanta", "planta baja")) or text in ("bj", "pb", "en"):
+        return 0
+    m = _FLOOR_INT_RE.match(text)
+    if m:
+        return int(m.group(1))
+    return None
 
 
 def key_fingerprint(api_key: str) -> str:
@@ -21,11 +48,8 @@ def image_cache_key(url: str, data: bytes | None = None) -> str:
 
 def approx_group_key(prop: dict[str, Any]) -> str:
     district = str(prop.get("district") or prop.get("neighborhood") or "madrid").strip().lower()
-    floor_raw = prop.get("floor")
-    try:
-        floor_val = int(floor_raw) if floor_raw is not None else -99
-    except (TypeError, ValueError):
-        floor_val = -99
+    floor_parsed = parse_floor(prop.get("floor"))
+    floor_val = floor_parsed if floor_parsed is not None else -99
 
     size = prop.get("size")
     try:
@@ -118,9 +142,13 @@ class RadarDB:
         reason: str = "",
         retry_after_seconds: float = 0.0,
         increment_attempts: bool = False,
-    ) -> None:
+        preserve_statuses: tuple[str, ...] = (),
+    ) -> str:
         now = time.time()
         existing = self.get_property(prop_id)
+        if existing is not None and preserve_statuses and existing["status"] in preserve_statuses:
+            return str(existing["status"])
+
         attempts = (existing["attempts"] if existing else 0) + (1 if increment_attempts else 0)
         next_retry = now + retry_after_seconds if retry_after_seconds > 0 else 0.0
 
@@ -133,53 +161,51 @@ class RadarDB:
         except (TypeError, ValueError):
             ppm2 = None
 
-        floor_val = prop.get("floor")
-        try:
-            floor_int = int(floor_val) if floor_val is not None else None
-        except (TypeError, ValueError):
-            floor_int = None
+        floor_int = parse_floor(prop.get("floor"))
 
         district = str(prop.get("district") or prop.get("neighborhood") or "desconocido").strip()
         group_key = approx_group_key(prop)
-        payload_json = json.dumps(prop, ensure_ascii=False)
+        compact_prop = {k: v for k, v in prop.items() if k not in ("raw", "_attempts")}
+        payload_json = json.dumps(compact_prop, ensure_ascii=False)
 
-        self.conn.execute(
-            """
-            INSERT INTO properties (
-                prop_id, group_key, district, price, size, price_per_m2,
-                floor, status, reason, attempts, next_retry_at, payload_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(prop_id) DO UPDATE SET
-                group_key = excluded.group_key,
-                district = excluded.district,
-                price = COALESCE(excluded.price, properties.price),
-                size = COALESCE(excluded.size, properties.size),
-                price_per_m2 = COALESCE(excluded.price_per_m2, properties.price_per_m2),
-                floor = COALESCE(excluded.floor, properties.floor),
-                status = excluded.status,
-                reason = excluded.reason,
-                attempts = excluded.attempts,
-                next_retry_at = excluded.next_retry_at,
-                payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at
-            """,
-            (
-                prop_id,
-                group_key,
-                district,
-                price,
-                size,
-                ppm2,
-                floor_int,
-                status,
-                reason,
-                attempts,
-                next_retry,
-                payload_json,
-                now,
-            ),
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO properties (
+                    prop_id, group_key, district, price, size, price_per_m2,
+                    floor, status, reason, attempts, next_retry_at, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(prop_id) DO UPDATE SET
+                    group_key = excluded.group_key,
+                    district = excluded.district,
+                    price = COALESCE(excluded.price, properties.price),
+                    size = COALESCE(excluded.size, properties.size),
+                    price_per_m2 = COALESCE(excluded.price_per_m2, properties.price_per_m2),
+                    floor = COALESCE(excluded.floor, properties.floor),
+                    status = excluded.status,
+                    reason = excluded.reason,
+                    attempts = excluded.attempts,
+                    next_retry_at = excluded.next_retry_at,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    prop_id,
+                    group_key,
+                    district,
+                    price,
+                    size,
+                    ppm2,
+                    floor_int,
+                    status,
+                    reason,
+                    attempts,
+                    next_retry,
+                    payload_json,
+                    now,
+                ),
+            )
+        return status
 
     def get_retryable_properties(self, statuses: tuple[str, ...], limit: int) -> list[dict[str, Any]]:
         if not statuses or limit <= 0:
