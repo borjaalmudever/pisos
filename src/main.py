@@ -7,8 +7,15 @@ from typing import Any
 
 import httpx
 
+from .ai import analyze_property_text, inspect_property_images
 from .db import RadarDB, approx_group_key
+from .filters import hard_filter
 from .realty import fetch_properties
+from .telegram_notifier import send_telegram_report
+
+RETRY_COOLDOWN_SECONDS = 3600.0
+MAX_AI_ATTEMPTS = 5
+MISSING_DATA_RETRY_SECONDS = 21600.0
 
 
 def _parse_keys(raw: str | None) -> list[str]:
@@ -27,44 +34,125 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _send_telegram(text: str) -> bool:
-    token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-    chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
-    if not token or not chat_id:
-        return False
-    try:
-        resp = httpx.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text[:4000],
-                "disable_web_page_preview": True,
-            },
-            timeout=15.0,
+def _process_item(
+    item: dict[str, Any],
+    db: RadarDB,
+    http: httpx.Client,
+    candidates: list[dict[str, Any]],
+    confirm_list: list[dict[str, Any]],
+) -> tuple[str, bool]:
+    """
+    Evalúa un inmueble por el embudo completo:
+      1. Comprueba si ya fue notificado (por ID o group_key).
+      2. Aplica hard_filter.
+      3. Inspecciona imágenes en caché visual.
+      4. Evalúa texto con IA (Gemini / Claude / heurística).
+    Devuelve (status_final, es_nuevo_para_notificar).
+    """
+    prop_id = str(item.get("id") or item.get("propertyCode") or "").strip()
+    if not prop_id:
+        return "skipped", False
+
+    existing = db.get_property(prop_id)
+    group_key = approx_group_key(item)
+    already_notified = (existing is not None and existing["status"] == "notified") or (
+        db.is_group_already_notified(group_key)
+    )
+    if already_notified:
+        # Nunca degradar 'notified' ni re-notificar duplicados del mismo grupo
+        if existing is None:
+            db.upsert_property(
+                prop_id=prop_id,
+                prop=item,
+                status="duplicate_notified",
+                reason=f"grupo ya notificado ({group_key})",
+            )
+        return "already_notified", False
+
+    filter_status, filter_reason = hard_filter(item)
+    if filter_status == "rejected_hard":
+        db.upsert_property(
+            prop_id=prop_id,
+            prop=item,
+            status="rejected_hard",
+            reason=filter_reason,
+            preserve_statuses=("notified",),
         )
-        return resp.status_code == 200
-    except httpx.HTTPError as exc:
-        print(f"TELEGRAM_WARN error={exc}", file=sys.stderr, flush=True)
-        return False
+        return "rejected_hard", False
 
+    if filter_status == "missing_data":
+        attempts = int(item.get("_attempts") or (existing["attempts"] if existing else 0)) + 1
+        db.upsert_property(
+            prop_id=prop_id,
+            prop=item,
+            status="missing_data",
+            reason=filter_reason,
+            retry_after_seconds=MISSING_DATA_RETRY_SECONDS if attempts < MAX_AI_ATTEMPTS else 0.0,
+            increment_attempts=True,
+            preserve_statuses=("notified",),
+        )
+        confirm_list.append({**item, "reason": filter_reason})
+        return "missing_data", False
 
-def _format_msg(item: dict[str, Any]) -> str:
-    title = str(item.get("title") or "Inmueble").strip()
-    price = item.get("price")
-    size = item.get("size")
-    district = str(item.get("district") or "").strip()
-    neighborhood = str(item.get("neighborhood") or "").strip()
-    url = str(item.get("url") or "").strip()
+    img_ok, img_reason = inspect_property_images(item, db=db, client=http)
+    if not img_ok:
+        db.upsert_property(
+            prop_id=prop_id,
+            prop=item,
+            status="rejected_vision",
+            reason=img_reason,
+            preserve_statuses=("notified",),
+        )
+        return "rejected_vision", False
 
-    loc = " / ".join(p for p in (district, neighborhood) if p) or "Madrid"
-    lines = [
-        f"Nuevo inmueble: {title}",
-        f"Zona: {loc}",
-        f"Precio: {price if price is not None else 'N/D'} EUR | Superficie: {size if size is not None else 'N/D'} m2",
-    ]
-    if url:
-        lines.append(url)
-    return "\n".join(lines)
+    ai_result = analyze_property_text(item, client=http)
+    decision = ai_result.get("decision", "pending")
+    notes = str(ai_result.get("notes") or "").strip()
+    suggested_offer = ai_result.get("suggested_offer")
+
+    if decision == "reject":
+        db.upsert_property(
+            prop_id=prop_id,
+            prop=item,
+            status="rejected_ai",
+            reason=notes or "descartado por IA",
+            increment_attempts=True,
+            preserve_statuses=("notified",),
+        )
+        return "rejected_ai", False
+
+    if decision == "pending":
+        attempts = int(item.get("_attempts") or (existing["attempts"] if existing else 0)) + 1
+        retry_after = RETRY_COOLDOWN_SECONDS if attempts < MAX_AI_ATTEMPTS else 0.0
+        db.upsert_property(
+            prop_id=prop_id,
+            prop=item,
+            status="pending_ai",
+            reason=notes or "pendiente de IA",
+            retry_after_seconds=retry_after,
+            increment_attempts=True,
+            preserve_statuses=("notified",),
+        )
+        if attempts >= MAX_AI_ATTEMPTS:
+            confirm_list.append({**item, "reason": notes or "IA agotó reintentos"})
+        return "pending_ai", False
+
+    # Candidato aceptado: marcar como 'candidate' hasta confirmar envío Telegram
+    enriched = {
+        **item,
+        "suggested_offer": suggested_offer,
+        "ai_notes": notes,
+    }
+    db.upsert_property(
+        prop_id=prop_id,
+        prop=enriched,
+        status="candidate",
+        reason=notes or "aceptado",
+        increment_attempts=True,
+        preserve_statuses=("notified",),
+    )
+    candidates.append(enriched)
+    return "candidate", True
 
 
 def main() -> int:
@@ -77,8 +165,11 @@ def main() -> int:
     db = RadarDB(db_path)
 
     fetched = 0
-    saved = 0
+    retried = 0
+    rejected = 0
+    pending = 0
     alerts = 0
+    truncated = False
     error_msg = ""
 
     try:
@@ -92,28 +183,81 @@ def main() -> int:
         fetched = len(items)
         print(f"RADAR_FETCHED count={fetched}", flush=True)
 
-        remaining_pending = max_pendientes
-        for item in items:
-            if (time.monotonic() - started) >= time_budget or remaining_pending <= 0:
-                break
+        candidates: list[dict[str, Any]] = []
+        confirm_list: list[dict[str, Any]] = []
+        processed_ids: set[str] = set()
 
-            prop_id = str(item.get("id") or item.get("propertyCode") or "").strip()
-            if not prop_id:
-                continue
+        with httpx.Client(timeout=20.0, follow_redirects=True) as http:
+            # 1) Procesar novedades traídas de RealtyAPI
+            for item in items:
+                if (time.monotonic() - started) >= time_budget:
+                    truncated = True
+                    break
+                prop_id = str(item.get("id") or item.get("propertyCode") or "").strip()
+                if not prop_id or prop_id in processed_ids:
+                    continue
+                processed_ids.add(prop_id)
 
-            existing = db.get_property(prop_id)
-            group_key = approx_group_key(item)
-            already_notified = (existing is not None and existing["status"] == "notified") or (
-                db.is_group_already_notified(group_key)
+                outcome, _ = _process_item(item, db, http, candidates, confirm_list)
+                if outcome.startswith("rejected"):
+                    rejected += 1
+                elif outcome in ("pending_ai", "missing_data"):
+                    pending += 1
+
+            # 2) Reintentar pendientes de IA / datos incompletos
+            retry_items = db.get_retryable_properties(
+                statuses=("pending_ai", "missing_data"),
+                limit=max_pendientes,
             )
+            for item in retry_items:
+                if (time.monotonic() - started) >= time_budget:
+                    truncated = True
+                    break
+                prop_id = str(item.get("id") or item.get("propertyCode") or "").strip()
+                if not prop_id or prop_id in processed_ids:
+                    continue
+                if int(item.get("_attempts") or 0) >= MAX_AI_ATTEMPTS:
+                    continue
+                processed_ids.add(prop_id)
+                retried += 1
 
-            db.upsert_property(prop_id=prop_id, prop=item, status="seen", reason="fetched")
-            saved += 1
-            remaining_pending -= 1
+                outcome, _ = _process_item(item, db, http, candidates, confirm_list)
+                if outcome.startswith("rejected"):
+                    rejected += 1
+                elif outcome in ("pending_ai", "missing_data"):
+                    pending += 1
 
-            if not already_notified and _send_telegram(_format_msg(item)):
-                db.upsert_property(prop_id=prop_id, prop=item, status="notified", reason="telegram_ok")
-                alerts += 1
+        # 3) Calcular medianas €/m² por distrito y enviar informe único por Telegram
+        if candidates or confirm_list:
+            districts = {
+                str(p.get("district") or "").strip()
+                for p in (*candidates, *confirm_list)
+                if str(p.get("district") or "").strip()
+            }
+            medians = {d: db.district_median_ppm2(d) for d in districts}
+            try:
+                sent = send_telegram_report(
+                    candidates=candidates,
+                    confirm_list=confirm_list,
+                    district_medians=medians,
+                    truncated_by_budget=truncated,
+                )
+            except Exception as exc:
+                sent = False
+                error_msg = f"telegram:{type(exc).__name__}"
+                print(f"TELEGRAM_WARN error={exc}", file=sys.stderr, flush=True)
+
+            if sent:
+                for cand in candidates:
+                    cid = str(cand.get("id") or cand.get("propertyCode") or "").strip()
+                    if cid:
+                        db.upsert_property(
+                            prop_id=cid,
+                            prop=cand,
+                            status="notified",
+                            reason="telegram_ok",
+                        )
+                        alerts += 1
 
         return 0
     except Exception as exc:
@@ -124,7 +268,8 @@ def main() -> int:
         db.close()
         elapsed = round(time.monotonic() - started, 2)
         print(
-            f"RADAR_METRICS fetched={fetched} saved={saved} alerts={alerts} "
+            f"RADAR_METRICS fetched={fetched} retried={retried} rejected={rejected} "
+            f"pending={pending} alerts={alerts} truncated={int(truncated)} "
             f"elapsed_s={elapsed} error={error_msg or 'none'}",
             flush=True,
         )
