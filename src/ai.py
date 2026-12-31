@@ -83,11 +83,31 @@ def analyze_property_text(
             "notes": "Evaluación heurística (sin clave IA)",
         }
 
+    prompt_fields = (
+        "id",
+        "title",
+        "address",
+        "district",
+        "neighborhood",
+        "price",
+        "size",
+        "rooms",
+        "floor",
+        "hasLift",
+        "hasParkingSpace",
+        "daysSinceListing",
+        "energyRating",
+        "statusText",
+        "housingType",
+        "description",
+    )
+    # Excluir fotos y metadatos internos para no gastar el límite de caracteres en URLs.
+    prompt_data = {k: prop[k] for k in prompt_fields if prop.get(k) not in (None, "")}
     prompt = (
         "Evalúa este piso en Madrid para compra residencial (sin reforma integral, "
         "sin okupas/nuda propiedad, buen encaje). Responde JSON estricto con "
         '{"decision":"accept|reject","suggested_offer":int,"notes":"breve"}. '
-        f"Datos: {json.dumps(prop, ensure_ascii=False)[:3500]}"
+        f"Datos: {json.dumps(prompt_data, ensure_ascii=False)[:3500]}"
     )
 
     owns_client = client is None
@@ -145,7 +165,9 @@ def inspect_property_images(
         return True, "sin fotos"
 
     owns_client = client is None
-    http = client or httpx.Client(timeout=12.0, follow_redirects=True)
+    http = client
+    # Sin veredictos por hash en caché, descargar las imágenes no aporta información.
+    hash_cache_active = db.has_hash_vision_cache()
     try:
         for url in selected:
             # Comprobar primero por URL normalizada sin descargar
@@ -153,6 +175,11 @@ def inspect_property_images(
             if cached_url is not None and cached_url[0] == "reject":
                 return False, cached_url[1] or "render/IA en caché"
 
+            if not hash_cache_active:
+                continue
+
+            if http is None:
+                http = httpx.Client(timeout=12.0, follow_redirects=True)
             raw_bytes: bytes | None = None
             try:
                 resp = http.get(url)
@@ -166,7 +193,7 @@ def inspect_property_images(
                 if cached_hash is not None and cached_hash[0] == "reject":
                     return False, cached_hash[1] or "render/IA en caché"
     finally:
-        if owns_client:
+        if owns_client and http is not None:
             http.close()
 
     return True, "sin proveedor de visión activo"

@@ -11,6 +11,7 @@ from typing import Any
 
 
 _FLOOR_INT_RE = re.compile(r"^\s*(-?\d+)\s*(?:º|ª|o|a|planta)?\b", re.IGNORECASE)
+REPORT_QUEUE_TTL_SECONDS = 7 * 24 * 3600
 
 
 def parse_floor(floor_raw: Any) -> int | None:
@@ -100,8 +101,12 @@ class RadarDB:
                 ON properties(status, next_retry_at);
             CREATE INDEX IF NOT EXISTS idx_properties_group
                 ON properties(group_key);
+            CREATE INDEX IF NOT EXISTS idx_properties_group_status
+                ON properties(group_key, status);
             CREATE INDEX IF NOT EXISTS idx_properties_district_ppm2
                 ON properties(district, price_per_m2);
+            CREATE INDEX IF NOT EXISTS idx_properties_lower_district_ppm2
+                ON properties(LOWER(district), price_per_m2);
 
             CREATE TABLE IF NOT EXISTS keys_state (
                 key_hash TEXT PRIMARY KEY,
@@ -117,6 +122,13 @@ class RadarDB:
                 verdict TEXT NOT NULL,
                 reason TEXT,
                 checked_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS report_queue (
+                prop_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                queued_at REAL NOT NULL
             );
             """
         )
@@ -207,20 +219,31 @@ class RadarDB:
             )
         return status
 
-    def get_retryable_properties(self, statuses: tuple[str, ...], limit: int) -> list[dict[str, Any]]:
+    def get_retryable_properties(
+        self,
+        statuses: tuple[str, ...],
+        limit: int,
+        max_attempts: int | None = None,
+    ) -> list[dict[str, Any]]:
         if not statuses or limit <= 0:
             return []
         now = time.time()
         placeholders = ",".join("?" for _ in statuses)
+        attempts_clause = "AND attempts < ?" if max_attempts is not None else ""
+        params: list[Any] = [*statuses, now]
+        if max_attempts is not None:
+            params.append(max_attempts)
+        params.append(limit)
         sql = f"""
             SELECT prop_id, attempts, payload_json
             FROM properties
             WHERE status IN ({placeholders})
               AND next_retry_at <= ?
-            ORDER BY updated_at ASC
+              {attempts_clause}
+            ORDER BY next_retry_at ASC, updated_at ASC
             LIMIT ?
         """
-        rows = self.conn.execute(sql, (*statuses, now, limit)).fetchall()
+        rows = self.conn.execute(sql, params).fetchall()
         results: list[dict[str, Any]] = []
         for r in rows:
             try:
@@ -244,26 +267,30 @@ class RadarDB:
     def district_median_ppm2(self, district: str) -> float | None:
         if not district:
             return None
-        rows = self.conn.execute(
-            """
-            SELECT price_per_m2
-            FROM properties
+        where = """
             WHERE LOWER(district) = LOWER(?)
               AND price_per_m2 IS NOT NULL
               AND price_per_m2 > 500
               AND price_per_m2 < 25000
-            ORDER BY price_per_m2 ASC
-            """,
-            (district.strip(),),
-        ).fetchall()
-        if not rows:
+        """
+        name = district.strip()
+        count_row = self.conn.execute(
+            f"SELECT COUNT(*) AS n FROM properties {where}", (name,)
+        ).fetchone()
+        n = int(count_row["n"]) if count_row else 0
+        if n == 0:
             return None
+        offset = (n - 1) // 2
+        limit = 2 if n % 2 == 0 else 1
+        rows = self.conn.execute(
+            f"SELECT price_per_m2 FROM properties {where} "
+            "ORDER BY price_per_m2 ASC LIMIT ? OFFSET ?",
+            (name, limit, offset),
+        ).fetchall()
         vals = [float(r["price_per_m2"]) for r in rows]
-        n = len(vals)
-        mid = n // 2
-        if n % 2 == 1:
-            return vals[mid]
-        return (vals[mid - 1] + vals[mid]) / 2.0
+        if not vals:
+            return None
+        return sum(vals) / len(vals)
 
     # --- Cuarentena / TTL de claves ---
 
@@ -321,6 +348,14 @@ class RadarDB:
 
     # --- Caché de visión ---
 
+    def has_hash_vision_cache(self) -> bool:
+        """Indica si existe algún veredicto por SHA-256 que justifique descargar fotos."""
+        row = self.conn.execute(
+            "SELECT 1 FROM vision_cache "
+            "WHERE cache_key >= 'sha256:' AND cache_key < 'sha256;' LIMIT 1"
+        ).fetchone()
+        return row is not None
+
     def get_vision_cache(self, cache_key: str) -> tuple[str, str] | None:
         row = self.conn.execute(
             "SELECT verdict, reason FROM vision_cache WHERE cache_key = ?",
@@ -344,3 +379,84 @@ class RadarDB:
             (cache_key, verdict, reason[:300], now),
         )
         self.conn.commit()
+
+    # --- Cola de dudosos para el siguiente informe ---
+
+    def queue_confirmations(
+        self,
+        items: Iterable[dict[str, Any]],
+        ttl_seconds: float = REPORT_QUEUE_TTL_SECONDS,
+    ) -> int:
+        """Guarda dudosos deduplicados por ID, purga caducados y devuelve los vivos."""
+        now = time.time()
+        cutoff = now - ttl_seconds
+        with self.conn:
+            self.conn.execute("DELETE FROM report_queue WHERE queued_at < ?", (cutoff,))
+            for item in items:
+                pid = str(item.get("id") or item.get("propertyCode") or "").strip()
+                if not pid:
+                    continue
+                compact = {k: v for k, v in item.items() if k not in ("raw", "_attempts")}
+                self.conn.execute(
+                    """
+                    INSERT INTO report_queue (prop_id, payload_json, reason, queued_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(prop_id) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        reason = excluded.reason,
+                        queued_at = excluded.queued_at
+                    """,
+                    (
+                        pid,
+                        json.dumps(compact, ensure_ascii=False),
+                        str(item.get("reason") or "")[:300],
+                        now,
+                    ),
+                )
+        return self.count_queued_confirmations(ttl_seconds=ttl_seconds)
+
+    def get_queued_confirmations(
+        self,
+        limit: int,
+        ttl_seconds: float = REPORT_QUEUE_TTL_SECONDS,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        cutoff = time.time() - ttl_seconds
+        with self.conn:
+            self.conn.execute("DELETE FROM report_queue WHERE queued_at < ?", (cutoff,))
+            rows = self.conn.execute(
+                "SELECT payload_json, reason FROM report_queue "
+                "ORDER BY queued_at ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                data = json.loads(r["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                data = {}
+            if not data.get("reason"):
+                data["reason"] = r["reason"] or "pendiente"
+            results.append(data)
+        return results
+
+    def delete_queued_confirmations(self, prop_ids: Iterable[str]) -> None:
+        ids = [str(pid).strip() for pid in prop_ids if str(pid).strip()]
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with self.conn:
+            self.conn.execute(
+                f"DELETE FROM report_queue WHERE prop_id IN ({placeholders})", ids
+            )
+
+    def count_queued_confirmations(
+        self,
+        ttl_seconds: float = REPORT_QUEUE_TTL_SECONDS,
+    ) -> int:
+        cutoff = time.time() - ttl_seconds
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM report_queue WHERE queued_at >= ?", (cutoff,)
+        ).fetchone()
+        return int(row["n"]) if row else 0

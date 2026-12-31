@@ -122,15 +122,17 @@ class RealtyPool:
 
 
 def buscar_anuncios(obj: Any, out: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if isinstance(obj, dict):
-        if obj.get("propertyCode"):
-            out.append(obj)
-        else:
-            for v in obj.values():
-                buscar_anuncios(v, out)
-    elif isinstance(obj, list):
-        for item in obj:
-            buscar_anuncios(item, out)
+    """Recorrido iterativo en el mismo orden que la recursión, sin descender en fichas ya halladas."""
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("propertyCode"):
+                out.append(node)
+                continue
+            stack.extend(reversed(list(node.values())))
+        elif isinstance(node, list):
+            stack.extend(reversed(node))
     return out
 
 

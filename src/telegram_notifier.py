@@ -6,6 +6,9 @@ from typing import Any
 import httpx
 
 MAX_TELEGRAM_CHARS = 3900
+MAX_TITLE_CHARS = 140
+MAX_NOTES_CHARS = 400
+MAX_REASON_CHARS = 200
 
 
 def send_telegram_report(
@@ -15,9 +18,10 @@ def send_telegram_report(
     truncated_by_budget: bool = False,
 ) -> bool:
     """
-    Envía el informe a Telegram solo si hay candidatos o pendientes por confirmar.
+    Envía el informe a Telegram solo si hay candidatos buenos (los dudosos acompañan al informe).
     """
-    if not candidates and not confirm_list:
+    # Solo se envía el informe si hay candidatos buenos; los dudosos nunca van solos.
+    if not candidates:
         return False
 
     token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -34,7 +38,7 @@ def send_telegram_report(
     lines: list[str] = ["<b>Radar Idealista — Candidatos</b>", ""]
 
     for item in candidates:
-        title = _esc(str(item.get("title") or "Piso"))
+        title = _esc(str(item.get("title") or "Piso")[:MAX_TITLE_CHARS])
         url = _safe_url(item.get("url"))
         district = str(item.get("district") or "").strip()
         neighborhood = str(item.get("neighborhood") or "").strip()
@@ -87,14 +91,14 @@ def send_telegram_report(
 
         notes = str(item.get("ai_notes") or "").strip()
         if notes:
-            lines.append(f"  {_esc(notes)}")
+            lines.append(f"  {_esc(notes[:MAX_NOTES_CHARS])}")
         lines.append("")
 
     if confirm_list:
         lines.append("<b>Por confirmar / Dudosos</b>")
         for item in confirm_list[:10]:
-            title = _esc(str(item.get("title") or item.get("id") or "Ficha"))
-            reason = _esc(str(item.get("reason") or "pendiente"))
+            title = _esc(str(item.get("title") or item.get("id") or "Ficha")[:MAX_TITLE_CHARS])
+            reason = _esc(str(item.get("reason") or "pendiente")[:MAX_REASON_CHARS])
             url = _safe_url(item.get("url"))
             if url:
                 lines.append(f'• <a href="{_esc(url)}">{title}</a> — {reason}')
@@ -142,7 +146,9 @@ def _split_message(lines: list[str], limit: int) -> list[str]:
     current: list[str] = []
     current_len = 0
 
-    for line in lines:
+    for raw_line in lines:
+        # Última barrera: ninguna línea puede superar el límite de Telegram por sí sola.
+        line = raw_line[:limit]
         add_len = len(line) + (1 if current else 0)
         if current and current_len + add_len > limit:
             chunks.append("\n".join(current).strip())

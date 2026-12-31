@@ -16,6 +16,7 @@ from .telegram_notifier import send_telegram_report
 RETRY_COOLDOWN_SECONDS = 3600.0
 MAX_AI_ATTEMPTS = 5
 MISSING_DATA_RETRY_SECONDS = 21600.0
+MAX_CONFIRM_IN_REPORT = 10
 
 
 def _parse_keys(raw: str | None) -> list[str]:
@@ -169,6 +170,7 @@ def main() -> int:
     rejected = 0
     pending = 0
     alerts = 0
+    queued = 0
     truncated = False
     error_msg = ""
 
@@ -179,7 +181,13 @@ def main() -> int:
             print("RADAR_WARN sin REALTY_KEYS configuradas.", flush=True)
             return 0
 
-        items = fetch_properties(keys=keys, db=db, limit=max_fichas)
+        items: list[dict[str, Any]] = []
+        try:
+            items = fetch_properties(keys=keys, db=db, limit=max_fichas)
+        except RuntimeError as exc:
+            # Aunque RealtyAPI falle, aún podemos reintentar pendientes y enviar el informe.
+            error_msg = f"fetch:{type(exc).__name__}"
+            print(f"REALTY_WARN {exc}", file=sys.stderr, flush=True)
         fetched = len(items)
         print(f"RADAR_FETCHED count={fetched}", flush=True)
 
@@ -208,6 +216,7 @@ def main() -> int:
             retry_items = db.get_retryable_properties(
                 statuses=("pending_ai", "missing_data"),
                 limit=max_pendientes,
+                max_attempts=MAX_AI_ATTEMPTS,
             )
             for item in retry_items:
                 if (time.monotonic() - started) >= time_budget:
@@ -227,29 +236,45 @@ def main() -> int:
                 elif outcome in ("pending_ai", "missing_data"):
                     pending += 1
 
-        # 3) Calcular medianas €/m² por distrito y enviar informe único por Telegram
-        if candidates or confirm_list:
+        # 3) Fusionar dudosos acumulados (FIFO, TTL 7d) con los de esta ejecución
+        def _pid(entry: dict[str, Any]) -> str:
+            return str(entry.get("id") or entry.get("propertyCode") or "").strip()
+
+        candidate_ids = {_pid(c) for c in candidates if _pid(c)}
+        confirm_by_id: dict[str, dict[str, Any]] = {}
+        for item in (*db.get_queued_confirmations(limit=MAX_CONFIRM_IN_REPORT), *confirm_list):
+            pid = _pid(item)
+            if not pid or pid in candidate_ids or pid in confirm_by_id:
+                continue
+            confirm_by_id[pid] = item
+        confirm_to_send = list(confirm_by_id.values())[:MAX_CONFIRM_IN_REPORT]
+        sent_confirm_ids = {_pid(item) for item in confirm_to_send if _pid(item)}
+
+        # 4) Enviar informe único por Telegram solo si hay candidatos buenos
+        sent = False
+        if candidates:
             districts = {
                 str(p.get("district") or "").strip()
-                for p in (*candidates, *confirm_list)
+                for p in (*candidates, *confirm_to_send)
                 if str(p.get("district") or "").strip()
             }
             medians = {d: db.district_median_ppm2(d) for d in districts}
             try:
                 sent = send_telegram_report(
                     candidates=candidates,
-                    confirm_list=confirm_list,
+                    confirm_list=confirm_to_send,
                     district_medians=medians,
                     truncated_by_budget=truncated,
                 )
             except Exception as exc:
                 sent = False
-                error_msg = f"telegram:{type(exc).__name__}"
+                tag = f"telegram:{type(exc).__name__}"
+                error_msg = f"{error_msg},{tag}" if error_msg else tag
                 print(f"TELEGRAM_WARN error={exc}", file=sys.stderr, flush=True)
 
             if sent:
                 for cand in candidates:
-                    cid = str(cand.get("id") or cand.get("propertyCode") or "").strip()
+                    cid = _pid(cand)
                     if cid:
                         db.upsert_property(
                             prop_id=cid,
@@ -258,10 +283,21 @@ def main() -> int:
                             reason="telegram_ok",
                         )
                         alerts += 1
+                # También retirar de la cola los que ahora son candidatos notificados
+                db.delete_queued_confirmations(sent_confirm_ids | candidate_ids)
+
+        # Los dudosos no enviados quedan guardados para el siguiente informe (o caducan a los 7d)
+        to_enqueue = (
+            [item for item in confirm_list if _pid(item) not in sent_confirm_ids]
+            if sent
+            else confirm_list
+        )
+        queued = db.queue_confirmations(to_enqueue)
 
         return 0
     except Exception as exc:
-        error_msg = type(exc).__name__
+        tag = type(exc).__name__
+        error_msg = f"{error_msg},{tag}" if error_msg else tag
         print(f"RADAR_ERROR {exc}", file=sys.stderr, flush=True)
         return 1
     finally:
@@ -269,7 +305,7 @@ def main() -> int:
         elapsed = round(time.monotonic() - started, 2)
         print(
             f"RADAR_METRICS fetched={fetched} retried={retried} rejected={rejected} "
-            f"pending={pending} alerts={alerts} truncated={int(truncated)} "
+            f"pending={pending} alerts={alerts} queued={queued} truncated={int(truncated)} "
             f"elapsed_s={elapsed} error={error_msg or 'none'}",
             flush=True,
         )
