@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from typing import Any
 
@@ -8,10 +9,7 @@ import httpx
 
 from .db import RadarDB
 
-BASE_URL = (
-    os.getenv("REALTY_API_URL", "https://idealista.realtyapi.io").strip()
-    or "https://idealista.realtyapi.io"
-)
+DEFAULT_BASE_URL = "https://idealista.realtyapi.io"
 
 
 class RealtyPool:
@@ -20,11 +18,20 @@ class RealtyPool:
         keys: list[str],
         db: RadarDB | None = None,
         base_url: str | None = None,
+        host: str | None = None,
         timeout: float = 30.0,
     ) -> None:
-        self.keys = [k.strip() for k in keys if k and k.strip()][:5]
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for k in keys:
+            kk = (k or "").strip()
+            if kk and kk not in seen:
+                seen.add(kk)
+                deduped.append(kk)
+        self.keys = deduped
         self.db = db
-        self.base_url = (base_url or BASE_URL).strip().rstrip("/")
+        self.base_url = (base_url or os.getenv("REALTY_API_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
+        self.host = (host if host is not None else os.getenv("REALTY_API_HOST", "")).strip()
         self.timeout = timeout
         self.idx = 0
         self.dead: set[str] = set()
@@ -44,6 +51,12 @@ class RealtyPool:
     def _mark_ok(self, key: str) -> None:
         if self.db is not None:
             self.db.mark_key_ok(key)
+
+    def _headers(self, key: str) -> dict[str, str]:
+        headers = {"x-realtyapi-key": key}
+        if self.host:
+            headers["x-realtyapi-host"] = self.host
+        return headers
 
     def get(self, ruta: str, params: dict[str, Any]) -> dict[str, Any]:
         if not self.keys:
@@ -69,7 +82,7 @@ class RealtyPool:
                     resp = self.client.get(
                         url,
                         params=clean_params,
-                        headers={"x-realtyapi-key": key},
+                        headers=self._headers(key),
                     )
                 except httpx.HTTPError:
                     self._quarantine(key, reason="http_error", cooldown_seconds=900.0)
@@ -144,6 +157,13 @@ def _safe_dict(raw: dict[str, Any], key: str) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def _extract_bool(raiz: dict[str, Any], *candidates: Any) -> bool | None:
+    for val in candidates:
+        if isinstance(val, bool):
+            return val
+    return None
+
+
 def _normalizar_ficha(raw: dict[str, Any], zona: str) -> dict[str, Any]:
     raiz = (
         raw.get("detail")
@@ -152,6 +172,9 @@ def _normalizar_ficha(raw: dict[str, Any], zona: str) -> dict[str, Any]:
     )
     price_info = _safe_dict(raiz, "priceInfo")
     suggested = _safe_dict(raiz, "suggestedTexts")
+    features = _safe_dict(raiz, "features")
+    parking = _safe_dict(raiz, "parkingSpace")
+    energy_cert = _safe_dict(raiz, "energyCertification")
 
     prop_id = str(raiz.get("propertyCode") or raiz.get("id") or "").strip()
     price = raiz.get("price") if raiz.get("price") is not None else price_info.get("amount")
@@ -172,10 +195,29 @@ def _normalizar_ficha(raw: dict[str, Any], zona: str) -> dict[str, Any]:
                 photos.append(str(img["url"]))
 
     title = suggested.get("title") or raiz.get("title") or address or prop_id
+    has_lift = _extract_bool(raiz, raiz.get("hasLift"), features.get("hasLift"), features.get("lift"))
+    has_parking = _extract_bool(
+        raiz,
+        raiz.get("hasParkingSpace"),
+        parking.get("hasParkingSpace"),
+        parking.get("includedInPrice"),
+    )
+    energy_rating = str(
+        raiz.get("energyRating")
+        or energy_cert.get("energyRating")
+        or energy_cert.get("rating")
+        or ""
+    ).strip().upper() or None
+    days_since_listing = (
+        raiz.get("daysSinceListing")
+        if raiz.get("daysSinceListing") is not None
+        else raiz.get("daysSinceUpdate")
+    )
 
     return {
         "id": prop_id,
         "propertyCode": prop_id,
+        "operation": str(raiz.get("operation") or "sale").strip().lower(),
         "title": str(title),
         "address": address,
         "district": zona,
@@ -184,12 +226,17 @@ def _normalizar_ficha(raw: dict[str, Any], zona: str) -> dict[str, Any]:
         "size": size,
         "rooms": raiz.get("rooms"),
         "floor": raiz.get("floor"),
+        "hasLift": has_lift,
+        "hasParkingSpace": has_parking,
+        "daysSinceListing": days_since_listing,
+        "energyRating": energy_rating,
+        "statusText": str(raiz.get("statusText") or raiz.get("status") or ""),
+        "housingType": str(raiz.get("housingType") or raiz.get("propertyType") or ""),
         "latitude": raiz.get("latitude"),
         "longitude": raiz.get("longitude"),
         "url": url,
         "photos": photos,
         "description": str(raiz.get("description") or ""),
-        "raw": raiz,
     }
 
 
@@ -198,7 +245,8 @@ def fetch_properties(
     db: RadarDB | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    base_url = (os.getenv("REALTY_API_URL") or BASE_URL).strip()
+    base_url = (os.getenv("REALTY_API_URL") or DEFAULT_BASE_URL).strip()
+    api_host = (os.getenv("REALTY_API_HOST") or "").strip()
     loc_arganzuela = (os.getenv("REALTY_LOC_ARGANZUELA") or "").strip()
     loc_puerta_angel = (os.getenv("REALTY_LOC_PUERTA_ANGEL") or "").strip()
     ruta = (os.getenv("REALTY_SEARCH_PATH") or "/search/bylocation").strip()
@@ -212,27 +260,35 @@ def fetch_properties(
     if not zonas or not keys or limit <= 0:
         return []
 
-    pool = RealtyPool(keys=keys, db=db, base_url=base_url)
+    pool = RealtyPool(keys=keys, db=db, base_url=base_url, host=api_host)
     resultados: list[dict[str, Any]] = []
     vistos: set[str] = set()
+    zonas_ok = 0
+    last_error: RuntimeError | None = None
 
     try:
         for zona, location_id, filtrar_barrio in zonas:
             if len(resultados) >= limit or pool.alive_count == 0:
                 break
 
-            resp = pool.get(
-                ruta,
-                {
-                    "location": "Madrid",
-                    "locationId": location_id,
-                    "country": "es",
-                    "searchType": "For_Sale",
-                    "propertyType": "homes",
-                    "page": 1,
-                    "resultCount": min(max(limit - len(resultados), 1), 50),
-                },
-            )
+            try:
+                resp = pool.get(
+                    ruta,
+                    {
+                        "location": "Madrid",
+                        "locationId": location_id,
+                        "country": "es",
+                        "searchType": "For_Sale",
+                        "propertyType": "homes",
+                        "page": 1,
+                        "resultCount": min(max(limit - len(resultados), 1), 50),
+                    },
+                )
+                zonas_ok += 1
+            except RuntimeError as exc:
+                last_error = exc
+                print(f"REALTY_WARN zone={zona} error={exc}", file=sys.stderr, flush=True)
+                continue
 
             elementos: list[dict[str, Any]] = []
             buscar_anuncios(resp, elementos)
@@ -241,15 +297,15 @@ def fetch_properties(
                 if not es_ficha_valida(raw):
                     continue
 
+                ficha = _normalizar_ficha(raw, zona)
                 if filtrar_barrio:
                     texto_barrio = " ".join(
-                        str(raw.get(k) or "")
+                        str(ficha.get(k) or "")
                         for k in ("neighborhood", "address", "title", "description")
                     ).lower()
                     if "puerta del ángel" not in texto_barrio and "puerta del angel" not in texto_barrio:
                         continue
 
-                ficha = _normalizar_ficha(raw, zona)
                 pid = ficha["id"]
                 if not pid or pid in vistos:
                     continue
@@ -260,5 +316,8 @@ def fetch_properties(
                     break
     finally:
         pool.close()
+
+    if zonas_ok == 0 and last_error is not None:
+        raise last_error
 
     return resultados
